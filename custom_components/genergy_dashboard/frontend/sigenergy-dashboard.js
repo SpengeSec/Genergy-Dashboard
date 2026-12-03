@@ -1,5 +1,5 @@
 /**
- * Genergy Dashboard v2.31.0 — Bundled Distribution
+ * Genergy Dashboard v2.31.1 — Bundled Distribution
  * 
  * Self-contained Lit Element cards for Home Assistant.
  * No build step required — loads directly as an ES module.
@@ -5653,6 +5653,62 @@ class SigenergySettingsCard extends HTMLElement {
           cfg2.features.emhass = true;
         }
       }
+
+      // Forecast sensors published by EMHASS publish-data. Stock names (sensor.p_batt_forecast,
+      // sensor.soc_batt_forecast, sensor.optim_status, ...) optionally with a prefix/suffix
+      // (multi-battery/inverter: sensor.p_batt_forecast_battery), plus the custom_*_id style
+      // names (sensor.mpc_batt_power, ...). EMHASS is detected from these alone: a stock add-on
+      // has no sensor.emhass_*_mode, which used to make this button find nothing.
+      const role = (stock, custom) => [
+        new RegExp('^sensor\\.([a-z0-9_]+_)?' + stock + '(_[a-z0-9_]+)?$'),
+        new RegExp('^sensor\\.([a-z0-9_]+_)?' + custom + '$'),
+      ];
+      const emhassRoles = [
+        ['mpc_battery', role('p_batt_forecast', 'mpc_batt_power')],
+        ['mpc_grid', role('p_grid_forecast', 'mpc_grid_power')],
+        ['mpc_pv', role('p_pv_forecast', 'mpc_pv_power')],
+        ['mpc_soc', role('soc_batt_forecast', 'mpc_batt_soc')],
+        ['mpc_load', role('p_load_forecast', 'mpc_load_power')],
+        ['mpc_optim_status', role('optim_status', 'mpc_optim_status')],
+        ['mpc_cost_fun', role('total_cost_fun_value', 'mpc_cost_fun')],
+        ['mpc_deferrable0', [/^sensor\.([a-z0-9_]+_)?p_deferrable0$/, /^sensor\.([a-z0-9_]+_)?mpc_deferrable0$/]],
+        ['mpc_deferrable1', [/^sensor\.([a-z0-9_]+_)?p_deferrable1$/, /^sensor\.([a-z0-9_]+_)?mpc_deferrable1$/]],
+      ];
+      // Only sensors that carry an EMHASS forecast list (or the status/cost scalars), so
+      // unrelated sensors that happen to share a name (e.g. *_pv_forecast from Solcast) are skipped.
+      const isEmhassForecast = (k) => {
+        const a = this._hass.states[k]?.attributes || {};
+        return ['forecasts', 'battery_scheduled_power', 'battery_scheduled_soc', 'deferrables_schedule'].some(x => Array.isArray(a[x]));
+      };
+      // Two naming families: stock (pattern 0) and custom_*_id (pattern 1). Some installs have
+      // both (e.g. stale stock sensors from an occasional dayahead publish), so pick ONE family:
+      // the one whose forecast sensors were updated most recently, instead of a picker per row.
+      const forecastKeys = ['mpc_battery', 'mpc_grid', 'mpc_pv', 'mpc_soc', 'mpc_load'];
+      const byFamily = [0, 1].map(fam => {
+        const res = {};
+        for (const [key, patterns] of emhassRoles) {
+          const scalar = key === 'mpc_optim_status' || key === 'mpc_cost_fun';
+          res[key] = this._findEntityCandidates(allKeys, [patterns[fam]], {
+            domainFilter: 'sensor',
+            excludes: [(k) => k.includes('haeo') || (!scalar && !isEmhassForecast(k)), 'p_pv_curtailment', 'custom_model'],
+          });
+        }
+        const roles = forecastKeys.filter(k => res[k].length > 0);
+        const fresh = Math.max(0, ...roles.flatMap(k => res[k].map(c => Date.parse(this._hass.states[c.id]?.last_updated || '') || 0)));
+        return { res, roles, fresh };
+      });
+      const usable = byFamily.filter(f => f.roles.length >= 2 || (f.roles.length >= 1 && f.res.mpc_optim_status.length > 0));
+      const best = usable.sort((x, y) => y.fresh - x.fresh)[0];
+      if (best) {
+        const emhassFound = best.res;
+        for (const [key] of emhassRoles) this._assignCandidate(key, emhassFound[key], cfg2, found);
+        if (cfg2.features.ems_provider === 'none' || !cfg2.features.ems_provider) {
+          cfg2.features.ems_provider = 'emhass';
+          cfg2.features.emhass = true;
+          cfg2.features.emhass_forecasts = true;
+        }
+        found.push('✓ EMHASS detected (' + (best === byFamily[0] ? 'standard' : 'custom') + ' sensor names)');
+      }
     }
     // Energy Manager detection — requires sensor.energy_manager_decision
     if (!statusKey && cfg2.features.ems_provider === 'none') {
@@ -7010,7 +7066,7 @@ class SigenergySettingsCard extends HTMLElement {
         type: 'area', opacity: 0.06, curve: 'smooth', extend_to: false,
         unit: ' kW', float_precision: fp, stroke_width: 1, stroke_dash: 5,
         show: { in_header: false, legend_value: false, in_legend: false },
-        data_generator: "const data = entity.attributes.forecasts;\nif (!data) return [];\nreturn data.map(d => [new Date(d.date).getTime(), parseFloat(d.mpc_pv_power) / 1000]);",
+        data_generator: "const data = entity.attributes.forecasts;\nif (!data) return [];\nreturn data.map(d => [new Date(d.date).getTime(), parseFloat(d[entity.entity_id.split('.')[1]] ?? d.mpc_pv_power) / 1000]);",
         yaxis_id: 'power'
       });
       // Battery forecast
@@ -7020,7 +7076,7 @@ class SigenergySettingsCard extends HTMLElement {
           type: 'area', opacity: 0.06, curve: 'stepline', extend_to: false,
           unit: ' kW', stroke_width: 1, stroke_dash: 5,
           show: { in_header: false, legend_value: false, in_legend: false },
-          data_generator: "const data = entity.attributes.battery_scheduled_power;\nif (!data) return [];\nreturn data.map(d => [new Date(d.date).getTime(), parseFloat(d.mpc_batt_power) / 1000]);",
+          data_generator: "const data = entity.attributes.battery_scheduled_power;\nif (!data) return [];\nreturn data.map(d => [new Date(d.date).getTime(), parseFloat(d[entity.entity_id.split('.')[1]] ?? d.mpc_batt_power) / 1000]);",
           yaxis_id: 'power', float_precision: 0
         });
       }
@@ -7031,7 +7087,7 @@ class SigenergySettingsCard extends HTMLElement {
           type: 'line', curve: 'stepline', stroke_width: 1, stroke_dash: 5,
           extend_to: false, unit: ' kW',
           show: { in_header: false, legend_value: false, in_legend: false },
-          data_generator: "const data = entity.attributes.forecasts;\nif (!data) return [];\nreturn data.map(d => [new Date(d.date).getTime(), parseFloat(d.mpc_grid_power) / 1000]);",
+          data_generator: "const data = entity.attributes.forecasts;\nif (!data) return [];\nreturn data.map(d => [new Date(d.date).getTime(), parseFloat(d[entity.entity_id.split('.')[1]] ?? d.mpc_grid_power) / 1000]);",
           yaxis_id: 'power', float_precision: 0
         });
       }
@@ -7042,7 +7098,7 @@ class SigenergySettingsCard extends HTMLElement {
           type: 'line', curve: 'smooth', extend_to: false, unit: ' kW',
           float_precision: fp, stroke_width: 1, stroke_dash: 4,
           show: { in_header: false, legend_value: false, in_chart: true, in_legend: false },
-          data_generator: "const data = entity.attributes.forecasts;\nif (!data) return [];\nreturn data.map(d => [new Date(d.date).getTime(), parseFloat(d.mpc_load_power) / 1000]);",
+          data_generator: "const data = entity.attributes.forecasts;\nif (!data) return [];\nreturn data.map(d => [new Date(d.date).getTime(), parseFloat(d[entity.entity_id.split('.')[1]] ?? d.mpc_load_power) / 1000]);",
           yaxis_id: 'power', invert: true, opacity: 0.6
         });
       }
@@ -7053,7 +7109,7 @@ class SigenergySettingsCard extends HTMLElement {
           type: 'line', curve: 'stepline', stroke_width: 1, stroke_dash: 5,
           extend_to: false, unit: ' %',
           show: { in_header: false, legend_value: false, in_legend: false },
-          data_generator: "const data = entity.attributes.battery_scheduled_soc;\nif (!data) return [];\nreturn data.map(d => [new Date(d.date).getTime(), parseFloat(d.mpc_batt_soc)]);",
+          data_generator: "const data = entity.attributes.battery_scheduled_soc;\nif (!data) return [];\nreturn data.map(d => [new Date(d.date).getTime(), parseFloat(d[entity.entity_id.split('.')[1]] ?? d.mpc_batt_soc)]);",
           yaxis_id: 'soc', float_precision: 1
         });
       }
@@ -7280,7 +7336,7 @@ return forecast.map(function(d) {
           color: '#FF6D00', type: 'area', opacity: 0.05, curve: 'stepline',
           extend_to: false, unit: ' kW', stroke_width: 0.8, stroke_dash: 4,
           show: { in_header: false, legend_value: false, in_legend: false },
-          data_generator: "const data = entity.attributes.deferrables_schedule;\nif (!data) return [];\nreturn data.map(d => [new Date(d.date).getTime(), parseFloat(d.mpc_deferrable0) / 1000]);",
+          data_generator: "const data = entity.attributes.deferrables_schedule;\nif (!data) return [];\nreturn data.map(d => [new Date(d.date).getTime(), parseFloat(d[entity.entity_id.split('.')[1]] ?? d.mpc_deferrable0) / 1000]);",
           yaxis_id: 'power', invert: true, float_precision: 0
         });
       }
@@ -7290,7 +7346,7 @@ return forecast.map(function(d) {
           color: '#26A69A', type: 'area', opacity: 0.05, curve: 'stepline',
           extend_to: false, unit: ' kW', stroke_width: 0.8, stroke_dash: 4,
           show: { in_header: false, legend_value: false, in_legend: false },
-          data_generator: "const data = entity.attributes.deferrables_schedule;\nif (!data) return [];\nreturn data.map(d => [new Date(d.date).getTime(), parseFloat(d.mpc_deferrable1) / 1000]);",
+          data_generator: "const data = entity.attributes.deferrables_schedule;\nif (!data) return [];\nreturn data.map(d => [new Date(d.date).getTime(), parseFloat(d[entity.entity_id.split('.')[1]] ?? d.mpc_deferrable1) / 1000]);",
           yaxis_id: 'power', invert: true, float_precision: 0
         });
       }
@@ -8151,6 +8207,7 @@ return __pts;`;
             if (b) emhassConfig.buy_price = b;
             if (s2) emhassConfig.sell_price = s2; }
           if (e.mpc_cost_fun) emhassConfig.net_cost = e.mpc_cost_fun;
+          if (e.mpc_optim_status) emhassConfig.optim_status = e.mpc_optim_status;
           // PAST EVENTS (BESS) tab — the card reads these from the recorder
           // (history/history_during_period), so the user's live inverter sensors work directly.
           // Source them from the Genergy Core-Power settings so the Past tab is universal instead
@@ -12607,7 +12664,7 @@ window.customCards.push({
 });
 
 console.info(
-  '%c GENERGY-DASHBOARD %c v2.31.0 ',
+  '%c GENERGY-DASHBOARD %c v2.31.1 ',
   'color: orange; font-weight: bold; background: black',
   'color: white; font-weight: bold; background: dimgray'
 );

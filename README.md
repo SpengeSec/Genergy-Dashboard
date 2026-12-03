@@ -379,6 +379,8 @@ To use: check the "**I have a Sigenergy inverter**" toggle on the first step of 
 
 > **Forecast Timeline**: Current releases use the native V2 event cards and modal overlay for forecast timelines. No `input_boolean.genergy_forecast_table` helper is required.
 
+> **Auto-detect**: the 🔍 button in Settings → EMS fills in these fields from the sensors EMHASS `publish-data` creates. Both the standard add-on names (`sensor.p_batt_forecast`, `sensor.p_grid_forecast`, `sensor.p_pv_forecast`, `sensor.p_load_forecast`, `sensor.soc_batt_forecast`, `sensor.optim_status`, `sensor.total_cost_fun_value`, `sensor.p_deferrable0/1`) and `custom_*_id` names such as `sensor.mpc_batt_power` are recognised. EMHASS only creates these sensors after a `publish-data` call, so run one after each optimisation. The `emhass_*` status fields are for custom setups and can stay empty with the standard add-on.
+
 | Settings Field | Description |
 |---|---|
 | `emhass_mode` | Current optimization mode (CHARGE/DISCHARGE/IDLE) |
@@ -389,6 +391,8 @@ To use: check the "**I have a Sigenergy inverter**" toggle on the first step of 
 | `mpc_pv` | MPC PV generation forecast (attribute: `forecasts`) |
 | `mpc_soc` | MPC battery SoC forecast (attribute: `battery_scheduled_soc`) |
 | `mpc_load` | MPC load forecast (attribute: `forecasts`) |
+| `mpc_optim_status` | Optimisation status (standard: `sensor.optim_status`) |
+| `mpc_cost_fun` | Cost function value (standard: `sensor.total_cost_fun_value`) |
 
 ### HAEO Entities (Optional — Enable HAEO in EMS section)
 
@@ -600,7 +604,7 @@ The house card composites multiple PNG layers:
 | **Light/wrong theme** | The integration auto-installs and reloads the `sigenergy_dark` theme. If the dashboard shows a white background: **1)** Ensure `/config/themes/sigenergy_dark.yaml` exists. **2)** Ensure `configuration.yaml` has `frontend:` with `themes: !include_dir_merge_named themes`. **3)** Restart HA or call `frontend.reload_themes` from Developer Tools → Services. The theme forces dark styling on the dashboard regardless of your HA light/dark mode setting. |
 | **House card shows no image** | Ensure the integration is properly installed — images are bundled in the `frontend/images/` directory |
 | **Charts show no data** | Ensure core entities (`solar_power`, `load_power`, etc.) are correctly set and have history data |
-| **EMHASS forecast lines not showing** | Set EMS Provider to EMHASS in Features tab, enable EMHASS Forecasts, then set MPC entity fields in Entities tab |
+| **EMHASS forecast lines not showing** | Click 🔍 in Settings → EMS (or set EMS Provider to EMHASS and fill in the MPC entity fields), enable EMHASS Forecasts, then **Apply Settings to Dashboard**. If 🔍 finds nothing, check Developer Tools → States for `sensor.p_batt_forecast`: if it is missing, EMHASS is not publishing (call `publish-data` after each optimisation) |
 | **HAEO forecast lines not showing** | Set EMS Provider to HAEO in Features tab, enable HAEO Forecasts, then set HAEO entity fields in Entities tab. Ensure HAEO sensors have a `forecast` attribute |
 | **Forecast timeline not showing** | Enable "Forecast Table" in Features → EMS section, choose an EMS provider, and configure the matching EMHASS, HAEO, or Energy Manager entities. Current releases use native V2 event cards; no `input_boolean.genergy_forecast_table` helper is required |
 | **Forecast timeline looks stale after updating** | Clear browser cache and hard-refresh (Ctrl+Shift+R / Cmd+Shift+R), then restart Home Assistant if the old card is still cached |

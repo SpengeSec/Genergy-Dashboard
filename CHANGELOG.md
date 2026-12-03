@@ -2,6 +2,15 @@
 
 All notable changes to the Genergy Dashboard are documented here.
 
+## [2.31.1] - 2026-12-03
+
+Standard EMHASS installs now work out of the box. After updating, fully reload open dashboards, click 🔍 in Settings > EMS once, then **Apply Settings to Dashboard** (the chart's plan lines are stored on Apply).
+
+### Fixed
+- **EMS auto-detect found nothing on a standard EMHASS add-on** -- The 🔍 button only recognised EMHASS through a custom `sensor.emhass_*_mode` sensor, which the add-on never creates. It now detects the sensors EMHASS publish-data creates: `sensor.p_batt_forecast`, `p_grid_forecast`, `p_pv_forecast`, `p_load_forecast`, `soc_batt_forecast`, `p_deferrable0/1`, `optim_status` and `total_cost_fun_value`, as well as the `custom_*_id` style names (`sensor.mpc_batt_power`, ...). It fills in the MPC entities and selects EMHASS as EMS. Only sensors carrying an EMHASS forecast list count, so Solcast's `*_pv_forecast` sensors are not mistaken for EMHASS. When both name sets exist (e.g. stale sensors from an occasional dayahead publish), the set updated most recently is used.
+- **EMHASS card showed no data with standard sensor names** -- Without card config the card always read the `sensor.mpc_*` names. It now uses the standard EMHASS name when the `mpc_*` sensor doesn't exist. The standard optimisation status is `sensor.optim_status` (was looked up as `sensor.mpc_optim_status`), and the status set in Settings is now passed to the card.
+- **Chart plan lines empty with standard sensor names** -- The Solar/Battery/Grid/Load/SOC/Deferrable (plan) lines read a hard-coded `mpc_*` value key from the forecast list. EMHASS names that key after the sensor, so they now read it from the entity id.
+
 ## [2.31.0] - 2026-12-03
 
 Price entities are editable for every setup and cost totals are no longer mistaken for prices, daily energy sensors are recognised by their daily reset instead of their size, and the Sankey and Battery Value card no longer lose track of the order of events within an hour. After updating, **fully reload every open dashboard** (hard refresh in the browser; in the Companion app force-close and reopen it), then click **Apply Settings to Dashboard** once. Apply is needed for the chart's price lines to skip a cost entity; the Settings changes, the Battery Value card and the Sankey work right after the reload. The setup-wizard changes only affect new installs (and need a Home Assistant restart to load).

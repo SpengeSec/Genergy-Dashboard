@@ -115,7 +115,7 @@ const _EMHASS_STD = {
   buy_price:             'sensor.unit_load_cost',
   sell_price:            'sensor.unit_prod_price',
   net_cost:              'sensor.total_cost_fun_value',
-  optim_status:          'sensor.mpc_optim_status',
+  optim_status:          'sensor.optim_status',
   emhass_automation:     'automation.emhass_run_mpc_optimizer',
   energy_capacity:       null, // Not available in standard EMHASS — configure via card YAML
   past_buy_price:        'sensor.unit_load_cost',
@@ -775,7 +775,20 @@ class EmhassEventsCard extends HTMLElement {
   }
 
   _eid(key) {
-    return this._config[key] || _EMHASS_MPC[key] || _EMHASS_STD[key] || null;
+    return this._config[key] || this._defaultEid(key);
+  }
+
+  // Built-in default for a sensor role: the first tier whose entity exists in HA, so a stock
+  // EMHASS install (sensor.p_batt_forecast, sensor.optim_status, ...) works without card config.
+  // Falls back to the tier-2 name when neither exists (unchanged behaviour, shown as missing).
+  _defaultEid(key) {
+    const mpc = _EMHASS_MPC[key] || null, std = _EMHASS_STD[key] || null;
+    const states = this._hass?.states;
+    if (states) {
+      if (mpc && states[mpc]) return mpc;
+      if (std && states[std]) return std;
+    }
+    return mpc || std;
   }
 
   _buildFcMap(entityId, candidates, mult) {
@@ -1336,8 +1349,7 @@ class EmhassEventsCard extends HTMLElement {
   _sensorSource(key) {
     const fromConfig = this._baseConfig?.[key];
     if (fromConfig) return { eid: fromConfig, src: 'card config' };
-    const def = _EMHASS_MPC[key] || _EMHASS_STD[key] || null;
-    return { eid: def, src: 'default' };
+    return { eid: this._defaultEid(key), src: 'default' };
   }
 
   // Show the entity actually in use for every empty override field (placeholder + tooltip),
