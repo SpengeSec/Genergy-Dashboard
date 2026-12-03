@@ -372,7 +372,7 @@ async function _genergyIsLifetimeCounter(hass, eid, key, cfg) {
   if (v.kind === 'daily') return { lifetime: false, kwh, kind: v.kind, why: v.why };
   if (v.kind === 'lifetime') return { lifetime: true, kwh, kind: v.kind, why: v.why };
   const bySize = _genergyLifetimeBySize(hass, eid, key, cfg);
-  return { lifetime: bySize, kwh, kind: 'unknown', why: bySize ? `${Math.round(kwh)} kWh and no history yet to check for a daily reset` : v.why };
+  return { lifetime: bySize, kwh, kind: 'unknown', why: bySize ? (v.why === 'not enough history' || /statistics/.test(v.why || '') ? 'no history yet to check for a daily reset' : 'it does not reset every day') : v.why };
 }
 
 class SigConfigStore {
@@ -1248,7 +1248,7 @@ function _genergyStatusLabel(type) {
   })[type] || 'Status';
 }
 
-function _genergyElementRows(type, cfg) {
+function _genergyElementRows(type, cfg, hass) {
   const e = cfg?.entities || {};
   if (type === 'solar') {
     return [
@@ -1283,8 +1283,8 @@ function _genergyElementRows(type, cfg) {
       { label: 'Grid power', entityId: e.grid_active || e.grid_power || e.grid_active_power || e.haeo_grid_power, unit: 'W' },
       { label: 'Import today', entityId: e.grid_import_today, unit: 'kWh' },
       { label: 'Export today', entityId: e.grid_export_today, unit: 'kWh' },
-      { label: 'Import price', entityId: e.current_import_price || e.buy_price, unit: '€/kWh' },
-      { label: 'Export price', entityId: e.current_export_price || e.sell_price, unit: '€/kWh' },
+      { label: 'Import price', entityId: _genergyLivePrice(hass, e, 'import'), unit: '€/kWh' },
+      { label: 'Export price', entityId: _genergyLivePrice(hass, e, 'export'), unit: '€/kWh' },
       { label: 'Import cost today', entityId: e.emhass_import_cost_daily || e.emhass_net_cost_today, unit: '€' },
       { label: 'Export earnings today', entityId: e.emhass_export_earnings_daily, unit: '€' },
       { label: 'Voltage L1', entityId: e.grid_voltage, unit: 'V' },
@@ -1362,7 +1362,7 @@ function _genergyOpenElementModal(type, detail, cfg, hass) {
   if (!meta) return false;
   const title = detail.label || meta.title;
   const color = detail.color || meta.color;
-  const rows = _genergyElementRows(type, cfg);
+  const rows = _genergyElementRows(type, cfg, hass);
   const modal = new GenergyModal({
     title,
     icon: meta.icon,
@@ -1374,10 +1374,10 @@ function _genergyOpenElementModal(type, detail, cfg, hass) {
   modal.open((body, tab) => {
     if (type === 'forecast') {
       const groups = [
-        { title: 'Power forecast', rows: _genergyElementRows('solar', cfg).slice(0, 5) },
-        { title: 'Battery / SoC forecast', rows: _genergyElementRows('battery', cfg).slice(0, 2).concat([{ label: 'MPC SoC', entityId: cfg.entities?.mpc_soc, unit: '%' }, { label: 'MPC battery', entityId: cfg.entities?.mpc_battery, unit: 'W' }]) },
-        { title: 'Pricing', rows: _genergyElementRows('grid', cfg).slice(3, 7) },
-        { title: 'Loads', rows: _genergyElementRows('home', cfg).concat([{ label: 'MPC load', entityId: cfg.entities?.mpc_load, unit: 'W' }]) },
+        { title: 'Power forecast', rows: _genergyElementRows('solar', cfg, hass).slice(0, 5) },
+        { title: 'Battery / SoC forecast', rows: _genergyElementRows('battery', cfg, hass).slice(0, 2).concat([{ label: 'MPC SoC', entityId: cfg.entities?.mpc_soc, unit: '%' }, { label: 'MPC battery', entityId: cfg.entities?.mpc_battery, unit: 'W' }]) },
+        { title: 'Pricing', rows: _genergyElementRows('grid', cfg, hass).slice(3, 7) },
+        { title: 'Loads', rows: _genergyElementRows('home', cfg, hass).concat([{ label: 'MPC load', entityId: cfg.entities?.mpc_load, unit: 'W' }]) },
       ];
       const visibleGroups = tab === 0 ? groups : [groups[Math.max(0, tab - 1)]];
       body.innerHTML = `<div style="padding:20px;color:var(--primary-text-color,#e0e4ec);">
@@ -1385,7 +1385,7 @@ function _genergyOpenElementModal(type, detail, cfg, hass) {
           ${_genergyMetric('Solar now', _genergyStateDisplay(hass, _genergyEntity(cfg, ['solar_power', 'haeo_solar_power']), 'W'), '#F0D850')}
           ${_genergyMetric('Load now', _genergyStateDisplay(hass, _genergyEntity(cfg, ['load_power', 'mpc_load', 'haeo_load_power']), 'W'), '#3498db')}
           ${_genergyMetric('Battery SoC', _genergyStateDisplay(hass, _genergyEntity(cfg, ['battery_soc', 'mpc_soc', 'haeo_battery_soc']), '%'), '#2ecc71')}
-          ${_genergyMetric('Import price', _genergyStateDisplay(hass, _genergyEntity(cfg, ['current_import_price', 'buy_price']), '€/kWh'), '#e74c3c')}
+          ${_genergyMetric('Import price', _genergyStateDisplay(hass, _genergyLivePrice(hass, cfg.entities, 'import'), '€/kWh'), '#e74c3c')}
         </div>
         ${visibleGroups.map(g => _genergySection(g.title, _genergyEntityRows(hass, g.rows))).join('')}
       </div>`;
@@ -1935,6 +1935,13 @@ function _genergyBvFirst(e, keys, hass) {
     return { key: k, eid: e[k], skipped };
   }
   return skipped.length ? { key: '', eid: '', skipped } : null;
+}
+
+// Live import / export price entity: Import/Export Price, else Buy/Sell Price, skipping a
+// cost total or a non-price unit (with hass)
+function _genergyLivePrice(hass, e, dir) {
+  const keys = dir === 'import' ? ['current_import_price', 'buy_price'] : ['current_export_price', 'sell_price'];
+  return _genergyBvFirst(e || {}, keys, hass)?.eid || '';
 }
 
 // Settings text for price entities that were passed over
@@ -8076,8 +8083,9 @@ return __pts;`;
           if (e.mpc_pv) emhassConfig.p_pv_forecast = e.mpc_pv;
           if (e.mpc_load) emhassConfig.p_load_forecast = e.mpc_load;
           if (e.mpc_soc) emhassConfig.soc_forecast = e.mpc_soc;
-          if (e.buy_price || e.current_import_price) emhassConfig.buy_price = e.buy_price || e.current_import_price;
-          if (e.sell_price || e.current_export_price) emhassConfig.sell_price = e.sell_price || e.current_export_price;
+          { const b = _genergyBvFirst(e, ['buy_price', 'current_import_price'], this._hass)?.eid, s2 = _genergyBvFirst(e, ['sell_price', 'current_export_price'], this._hass)?.eid;
+            if (b) emhassConfig.buy_price = b;
+            if (s2) emhassConfig.sell_price = s2; }
           if (e.mpc_cost_fun) emhassConfig.net_cost = e.mpc_cost_fun;
           // PAST EVENTS (BESS) tab — the card reads these from the recorder
           // (history/history_during_period), so the user's live inverter sensors work directly.
@@ -8099,8 +8107,9 @@ return __pts;`;
           // (sensor.amber_express_home_*), so non-Amber users get €0.0000 in the Past tab. Source
           // them from the live import/export price sensors — the card reads their recorder history,
           // which IS the actual past price. Guarded so blank → card default.
-          if (e.current_import_price || e.buy_price) emhassConfig.past_buy_price = e.current_import_price || e.buy_price;
-          if (e.current_export_price || e.sell_price) emhassConfig.past_sell_price = e.current_export_price || e.sell_price;
+          { const pb = _genergyLivePrice(this._hass, e, 'import'), ps = _genergyLivePrice(this._hass, e, 'export');
+            if (pb) emhassConfig.past_buy_price = pb;
+            if (ps) emhassConfig.past_sell_price = ps; }
           emhassConfig.currency_symbol = cfg.pricing?.currency || '$';
           innerCard = emhassConfig;
         } else if (emsP === 'energy_manager') {
