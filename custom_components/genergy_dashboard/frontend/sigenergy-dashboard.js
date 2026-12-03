@@ -1,5 +1,5 @@
 /**
- * Genergy Dashboard v2.30.1 — Bundled Distribution
+ * Genergy Dashboard v2.31.0 — Bundled Distribution
  * 
  * Self-contained Lit Element cards for Home Assistant.
  * No build step required — loads directly as an ES module.
@@ -2035,8 +2035,9 @@ function _genergyBatteryCostReplay(hours, solarFree) {
       E += h.charge; Eg += fromGrid; Es += fromSolar;
       used++;
     }
-    // Never hold more than the battery actually stores
-    if (h.storedKwh != null && E > h.storedKwh && E > 0) {
+    // Never hold more than the battery actually stores (the hour's mean SoC: checked at the
+    // end of the hour, not after each of its 5-minute steps)
+    if (!h.midHour && h.storedKwh != null && E > h.storedKwh && E > 0) {
       const k = (E - h.storedKwh) / E;
       V -= V * k; Eg -= Eg * k; Es -= Es * k; E = h.storedKwh;
     }
@@ -2081,6 +2082,35 @@ function _genergyBvHours(stats, ids, factors, capKwh, nowPrices) {
   return { hours, checked: { change: change.has, mean: mean.has } };
 }
 
+// Hours whose totals hide the order of events: the battery charged AND discharged, or charged
+// while both solar and the house were active (solar may have charged it at 12:10 and the
+// house run on the grid at 12:40, which the hour's net makes look like grid charge). Same
+// idea as the Sankey's mixed-hour split (#56).
+function _genergyBvMixed(h) {
+  return h.charge >= 0.05 && (h.discharge >= 0.05 || (h.solar >= 0.05 && h.load >= 0.05));
+}
+
+// Pure: replace each mixed hour by its 5-minute steps (energy scaled to the hour's totals,
+// prices and stored energy from the hour). `five`: { t: { solar, charge, discharge, load } }.
+function _genergyBvSplitHours(hours, five) {
+  const out = [];
+  for (const h of hours) {
+    const steps = _genergyBvMixed(h) ? Object.keys(five).map(Number).filter(t => t >= h.t && t < h.t + 3600000).sort((a, b) => a - b) : [];
+    if (!steps.length) { out.push(h); continue; }
+    const sub = steps.map(t => ({ ...h, t, midHour: true, solar: five[t].solar || 0, charge: five[t].charge || 0, discharge: five[t].discharge || 0, load: five[t].load || 0 }));
+    for (const f of ['solar', 'charge', 'discharge', 'load']) {
+      const sum = sub.reduce((a, x) => a + x[f], 0);
+      if (sum > 1e-9) sub.forEach(x => { x[f] *= h[f] / sum; });
+      else { sub.forEach(x => { x[f] = 0; }); sub[sub.length - 1][f] = h[f]; }
+    }
+    sub[sub.length - 1].midHour = false;
+    out.push(...sub);
+  }
+  return out;
+}
+
+let _genergyBvFiveCache = null;
+
 async function _genergyFetchBatteryCost(hass, cfg) {
   const ids = _genergyBvEntities(cfg, hass);
   const capKwh = _genergyBatteryKwh(hass, cfg.entities || {});
@@ -2096,7 +2126,41 @@ async function _genergyFetchBatteryCost(hass, cfg) {
   energyIds.forEach(id => { factors[id] = _genergyKwhFactor(hass, id); });
   [ids.importPrice, ids.exportPrice].filter(Boolean).forEach(id => { factors[id] = _genergyPriceFactor(hass, id); });
   const nowPrices = { imp: _genergyPriceNow(hass, ids.importPrice), exp: _genergyPriceNow(hass, ids.exportPrice) };
-  const { hours, checked } = _genergyBvHours(stats || {}, ids, factors, capKwh, nowPrices);
+  let { hours, checked } = _genergyBvHours(stats || {}, ids, factors, capKwh, nowPrices);
+  // Mixed hours from the short-term 5-minute statistics (kept ~10 days, so the whole window)
+  const mixed = hours.filter(h => _genergyBvMixed(h) && Date.now() - h.t < _GENERGY_SHORT_TERM_DAYS * 86400000);
+  if (mixed.length && checked.change.has(ids.charge)) {
+    try {
+      // Completed hours' 5-minute steps are kept between refreshes; only newer ones are fetched
+      const key = JSON.stringify([ids.charge, ids.discharge, ids.solar, ids.load]);
+      let c = _genergyBvFiveCache;
+      if (!c || c.key !== key) c = _genergyBvFiveCache = { key, byT: {}, until: 0 };
+      const from = Math.max(mixed[0].t, c.until);
+      const to = Math.min(end.getTime(), mixed[mixed.length - 1].t + 3600000);
+      if (to > from) {
+        const five = await hass.connection.sendMessagePromise({
+          type: 'recorder/statistics_during_period', start_time: new Date(from).toISOString(), end_time: new Date(to).toISOString(),
+          statistic_ids: energyIds, period: '5minute', types: ['change'],
+        });
+        if (Array.isArray(five?.[ids.charge]) && five[ids.charge].length) {
+          const add = (eid, field) => (five?.[eid] || []).forEach(p => {
+            if (p.change == null) return;
+            const x = c.byT[p.start] = c.byT[p.start] || {};
+            x[field] = (x[field] || 0) + Math.max(0, p.change * (factors[eid] ?? 1));
+          });
+          for (const t of Object.keys(c.byT)) if (+t >= from) delete c.byT[t];
+          if (ids.charge) add(ids.charge, 'charge');
+          if (ids.discharge) add(ids.discharge, 'discharge');
+          if (ids.solar.every(id => checked.change.has(id))) ids.solar.forEach(id => add(id, 'solar'));
+          if (ids.load.every(id => checked.change.has(id))) ids.load.forEach(id => add(id, 'load'));
+          const hourStart = new Date(end); hourStart.setMinutes(0, 0, 0);
+          c.until = Math.min(to, hourStart.getTime());   // the current hour is fetched again next time
+        }
+      }
+      for (const t of Object.keys(c.byT)) if (+t < start.getTime() - 3600000) delete c.byT[t];
+      if (Object.keys(c.byT).length) hours = _genergyBvSplitHours(hours, c.byT);
+    } catch (e) { /* no short-term statistics: hourly */ }
+  }
   const replay = checked.change.has(ids.charge)
     ? _genergyBatteryCostReplay(hours, cfg.pricing?.battery_value_solar === 'free') : null;
   return { replay, checked };
@@ -12543,7 +12607,7 @@ window.customCards.push({
 });
 
 console.info(
-  '%c GENERGY-DASHBOARD %c v2.30.1 ',
+  '%c GENERGY-DASHBOARD %c v2.31.0 ',
   'color: orange; font-weight: bold; background: black',
   'color: white; font-weight: bold; background: dimgray'
 );
