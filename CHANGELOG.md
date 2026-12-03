@@ -2,6 +2,15 @@
 
 All notable changes to the Genergy Dashboard are documented here.
 
+## [Unreleased]
+
+### Fixed
+- **Sankey sent battery energy to the grid in hours where flows changed direction** ([#56](https://github.com/SpengeSec/Genergy-Dashboard/issues/56)) -- The Sankey splits the day per hour. When export, battery discharge and battery charge happened at different times within one hour (e.g. export at 16:10, EV charging from PV and battery at 16:30), that hour's totals were netted, and the battery discharge ended up as battery → grid instead of battery → EV. Those hours are now split into their 5-minute statistics (Home Assistant keeps them about 10 days; older days stay hourly). Other hours stay hourly, because with inverters that count in 0.1 kWh steps 5-minute data everywhere adds as much error as it removes. Measured over 9 days against the power sensors on a Deye system: hourly 3.7% of the energy on the wrong link, 5-minute everywhere 3.75%, the new split 2.3%. The extra statistics query only runs on days with such hours and only covers them.
+- **Import/Export price showing cost entities** ([#57](https://github.com/SpengeSec/Genergy-Dashboard/issues/57)) -- The live Import/Export Price fields could only be edited with EMHASS or HAEO selected as EMS, but the chart, Insights and Battery Value card use them before Buy/Sell Price. They are now in Settings > Entities > Price Entities for everyone. A cost or earnings total (a currency amount that keeps adding up, e.g. EUR today) in a price field gets a warning there, and the Battery Value card and the chart price lines skip it and use the next price entity instead. Settings > Pricing says which entity was skipped and why.
+- **Setup wizard filled in EMHASS entity names that don't exist** -- "Enable EMHASS (auto-fills standard entity names)" now only fills in names that exist in your Home Assistant (same for Solcast and Energy Manager).
+- **New installs opened with EMHASS selected as EMS** -- The generated dashboard now follows the EMHASS / HAEO / Energy Manager choice from setup (or None).
+- **"Lifetime entity detected" on large daily counters** -- A daily energy sensor above 50 kWh (e.g. battery charge with a 58 kWh battery) was taken for a lifetime counter, and auto-detect could replace it with a daily helper. Whether a counter is daily is now decided by whether it resets: if the hourly statistics show it dropping back to about zero once a day over the last 3 days, it is daily, whatever its size or the time of the reset (many inverters reset on their own clock or at first light). A counter that never went down in that time is not daily, even if it is small. Only without enough history does the size rule still apply, raised to 3× the battery capacity for battery counters. The warning shows the reason, e.g. "never reset in the last 3 days".
+
 ## [2.30.1] - 2026-11-18
 
 The Battery Value card now works with any setup. No Apply needed; fully reload open dashboards (and the Companion app) after updating.

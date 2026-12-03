@@ -284,6 +284,97 @@ const SANKEY_THEMES = {
   vibrant: { solar: '#c8b84a', battery: '#00d4b8', grid_import: '#6b7fd4', home: '#e8337f', grid_export: '#7c5cbf', ev: '#ff69b4', ev2: '#e05580', hp: '#e67e22', solar3p: '#8fbf4a', losses: '#444444' },
 };
 
+// ── Daily or lifetime energy counter? ─────────────────────────────────────────────
+// What makes a counter "daily" is that it falls back to ~0 once a day; a lifetime counter
+// never goes down. Size says little (a big battery or PV array passes 50 kWh/day), and the
+// reset is not always at 00:00 (many inverters reset on their own clock, or at wake-up /
+// first PV), so this looks for a sustained drop anywhere in the last 3 days of hourly
+// statistics. Result: { kind: 'daily'|'lifetime'|'unknown', resets, hours, kwh, why }.
+const _genergyCounterCache = {};
+const _GENERGY_COUNTER_TTL = 30 * 60 * 1000;
+
+// Pure: hourly end-of-hour values (kWh, oldest first, nulls allowed) → verdict
+function _genergyCounterVerdict(vals) {
+  const pts = vals.map((v, i) => ({ v, i })).filter(p => p.v != null && isFinite(p.v));
+  const hours = pts.length ? pts[pts.length - 1].i - pts[0].i + 1 : 0;
+  if (pts.length < 24) return { kind: 'unknown', resets: 0, hours, why: 'not enough history' };
+  let resets = 0;
+  for (let n = 1; n < pts.length; n++) {
+    const prev = pts[n - 1].v, cur = pts[n].v;
+    if (!(prev >= 0.2 && cur < prev * 0.5)) continue;
+    // Sustained: still below half of the old value an hour later (a lifetime counter that
+    // glitches to 0 for one update jumps straight back)
+    const next = pts[n + 1] ? pts[n + 1].v : cur;
+    if (next < prev * 0.5) resets++;
+  }
+  const rose = pts[pts.length - 1].v > pts[0].v + 0.05 || resets > 0;
+  if (resets >= Math.max(1, Math.floor(hours / 24) - 1)) return { kind: 'daily', resets, hours, why: `reset ${resets}× in the last ${Math.round(hours / 24)} days` };
+  if (resets === 0 && hours >= 36 && rose) return { kind: 'lifetime', resets, hours, why: `never reset in the last ${Math.round(hours / 24 * 10) / 10} days` };
+  return { kind: 'unknown', resets, hours, why: resets ? 'resets less than once a day' : 'did not change' };
+}
+
+async function _genergyCounterKind(hass, eid) {
+  const st = eid && hass?.states?.[eid];
+  if (!st) return { kind: 'unknown', why: 'entity not found' };
+  const lr = Date.parse(st.attributes?.last_reset || '');
+  // state_class total with a last_reset in the past ~26 h: a periodically resetting meter
+  if (isFinite(lr) && Date.now() - lr < 26 * 3600000) return { kind: 'daily', why: 'last_reset ' + st.attributes.last_reset };
+  const hit = _genergyCounterCache[eid];
+  if (hit && Date.now() - hit.at < _GENERGY_COUNTER_TTL) return hit.res;
+  const entry = _genergyCounterCache[eid] = { at: Date.now(), res: (async () => {
+    if (!['total', 'total_increasing'].includes(st.attributes?.state_class)) return { kind: 'unknown', why: 'no statistics (no state_class)' };
+    try {
+      const end = new Date(); end.setMinutes(0, 0, 0);
+      const start = new Date(end.getTime() - 72 * 3600000);
+      const stats = await hass.connection.sendMessagePromise({
+        type: 'recorder/statistics_during_period', start_time: start.toISOString(), end_time: end.toISOString(),
+        statistic_ids: [eid], period: 'hour', types: ['state'],
+      });
+      const f = _genergyKwhFactor(hass, eid);
+      const byHour = {};
+      for (const p of stats?.[eid] || []) if (p.state != null) byHour[Math.round((p.start - start.getTime()) / 3600000)] = p.state * f;
+      const vals = Array.from({ length: 72 }, (_, i) => byHour[i] ?? null);
+      return _genergyCounterVerdict(vals);
+    } catch (e) {
+      return { kind: 'unknown', why: 'statistics unavailable' };
+    }
+  })() };
+  const res = await entry.res;
+  entry.res = res;
+  return res;
+}
+
+// Without enough history: the old size rule, but scaled to the battery for battery counters
+// (a 58 kWh battery can charge more than 50 kWh in a day).
+function _genergyLifetimeBySize(hass, eid, key, cfg) {
+  const st = hass?.states?.[eid];
+  if (!st) return false;
+  const lower = eid.toLowerCase();
+  if (/daily|_today|_day(_|$)|summary_day/.test(lower)) return false;
+  const u = st.attributes?.unit_of_measurement || '';
+  if (!['kWh', 'MWh', 'Wh'].includes(u) || !['total', 'total_increasing'].includes(st.attributes?.state_class)) return false;
+  const kwh = parseFloat(st.state) * _genergyKwhFactor(hass, eid);
+  let limit = 50;
+  if (/battery/.test(key || '')) {
+    const cap = cfg ? _genergyBatteryKwh(hass, cfg.entities || {}) : null;
+    if (cap) limit = Math.max(limit, cap * 3);
+  }
+  return kwh > limit;
+}
+
+// One answer for the settings banner and the auto-created helpers.
+// → { lifetime: bool, kwh, why, kind }
+async function _genergyIsLifetimeCounter(hass, eid, key, cfg) {
+  const st = hass?.states?.[eid];
+  if (!st) return { lifetime: false, kind: 'unknown', why: 'entity not found' };
+  const kwh = parseFloat(st.state) * _genergyKwhFactor(hass, eid);
+  const v = await _genergyCounterKind(hass, eid);
+  if (v.kind === 'daily') return { lifetime: false, kwh, kind: v.kind, why: v.why };
+  if (v.kind === 'lifetime') return { lifetime: true, kwh, kind: v.kind, why: v.why };
+  const bySize = _genergyLifetimeBySize(hass, eid, key, cfg);
+  return { lifetime: bySize, kwh, kind: 'unknown', why: bySize ? `${Math.round(kwh)} kWh and no history yet to check for a daily reset` : v.why };
+}
+
 class SigConfigStore {
   constructor() {
     this._config = null;
@@ -1815,24 +1906,59 @@ function _genergyBatteryKwh(hass, e) {
   return v;   // kWh or no unit
 }
 
-function _genergyBvFirst(e, keys) {
-  for (const k of keys) if (e[k]) return { key: k, eid: e[k] };
-  return null;
+// Is this entity a unit price (currency per kWh) or a running cost / earnings total?
+// 'cost': a currency amount that accumulates (unit without "/…Wh", state_class total or
+// total_increasing), e.g. HA Energy's "…_cost" or a daily import cost. 'other': some other
+// unit (€/h, W, %…). 'price' otherwise; unit-less sensors get the benefit of the doubt.
+// Entity names do not count: EMHASS templates call a €/kWh price sensor.current_import_cost.
+function _genergyPriceKind(hass, eid) {
+  const st = eid && hass?.states?.[eid];
+  if (!st) return 'unknown';
+  const a = st.attributes || {};
+  const u = String(a.unit_of_measurement || '').trim();
+  if (!u) return 'price';
+  if (/\/\s*[kmg]?wh$/i.test(u)) return 'price';
+  if (u.includes('/') || /^([kmg]?w|[kmg]?wh|%|v|a|°c|°f)$/i.test(u)) return 'other';
+  if (['total', 'total_increasing'].includes(a.state_class)) return 'cost';
+  if (a.device_class === 'monetary' || /^[^\d\s]{1,4}$/.test(u)) return 'price';   // bare "€"/"EUR" measurement: likely a price
+  return 'other';
 }
 
-function _genergyBvEntities(cfg) {
+// First configured key of `keys`; with hass, skips entities that are clearly not a unit
+// price (a cost total or another unit) so a wrong entity in one slot falls through
+function _genergyBvFirst(e, keys, hass) {
+  const skipped = [];
+  for (const k of keys) {
+    if (!e[k]) continue;
+    const kind = hass ? _genergyPriceKind(hass, e[k]) : 'price';
+    if (kind === 'cost' || kind === 'other') { skipped.push({ key: k, eid: e[k], kind }); continue; }
+    return { key: k, eid: e[k], skipped };
+  }
+  return skipped.length ? { key: '', eid: '', skipped } : null;
+}
+
+// Settings text for price entities that were passed over
+function _genergyPriceSkipNote(hass, skipped) {
+  return (skipped || []).map(x => {
+    const u = hass?.states?.[x.eid]?.attributes?.unit_of_measurement || 'no unit';
+    return `${x.eid} (${x.key}) skipped: ${x.kind === 'cost' ? `a running total in ${u}, not a price per kWh` : `unit ${u} is not a price per kWh`}`;
+  }).join('; ');
+}
+
+function _genergyBvEntities(cfg, hass) {
   const e = cfg.entities || {}, f = cfg.features || {};
   // Same inputs as the Sankey: 3rd-party PV is solar too; an EV / heat pump not already
   // inside Load Energy Today is extra consumption
   const solar = [e.solar_energy_today, e.third_party_pv_energy_today].filter(Boolean);
   const load = [e.load_energy_today, ..._genergyDeviceEntities(f, e)
     .filter(d => d.entity && !_genergyDeviceInLoad(f, d.dev)).map(d => d.entity)].filter(Boolean);
-  const imp = _genergyBvFirst(e, _GENERGY_BV_IMPORT_KEYS), exp = _genergyBvFirst(e, _GENERGY_BV_EXPORT_KEYS);
+  const imp = _genergyBvFirst(e, _GENERGY_BV_IMPORT_KEYS, hass), exp = _genergyBvFirst(e, _GENERGY_BV_EXPORT_KEYS, hass);
   return {
     soc: e.battery_soc || '', charge: e.battery_charge_today || '', discharge: e.battery_discharge_today || '',
     solar, load,
     importPrice: imp?.eid || '', importKey: imp?.key || '',
     exportPrice: exp?.eid || '', exportKey: exp?.key || '',
+    importSkipped: imp?.skipped || [], exportSkipped: exp?.skipped || [],
   };
 }
 
@@ -1840,7 +1966,7 @@ function _genergyBvEntities(cfg) {
 // `checked` (a finished statistics fetch: { change: Set, mean: Set }) replaces the
 // state_class hint once available. status: ok | missing | no_history | unavailable.
 function _genergyBvInputs(hass, cfg, checked) {
-  const ids = _genergyBvEntities(cfg);
+  const ids = _genergyBvEntities(cfg, hass);
   const solarFree = cfg.pricing?.battery_value_solar === 'free';
   const st = (eid) => hass?.states?.[eid];
   const status = (eids, kind) => {
@@ -1851,22 +1977,22 @@ function _genergyBvInputs(hass, cfg, checked) {
       : (kind === 'energy' ? ['total', 'total_increasing'].includes(st(id).attributes?.state_class) : st(id).attributes?.state_class === 'measurement');
     return eids.every(ok) ? 'ok' : 'no_history';
   };
-  const row = (id, label, eids, kind, required, ifMissing, ifNoHistory) => {
+  const row = (id, label, eids, kind, required, ifMissing, ifNoHistory, warn = '') => {
     const s = status(eids, kind);
-    return { id, label, entities: eids, kind, required, status: s, verified: !!checked, effect: s === 'ok' ? '' : (s === 'no_history' ? ifNoHistory : ifMissing) };
+    return { id, label, entities: eids, kind, required, status: s, verified: !!checked, effect: s === 'ok' ? '' : (s === 'no_history' ? ifNoHistory : ifMissing), warn };
   };
   const energyHint = 'has no energy statistics (needs state_class total or total_increasing)';
   return [
     row('charge', 'Battery charge energy', [ids.charge].filter(Boolean), 'energy', true,
       'Required: without it the card uses the current import price', energyHint + ': the card uses the current import price'),
     row('import', 'Import price', [ids.importPrice].filter(Boolean), 'price', true,
-      'Required: set an import price entity in Settings → Entities, or pick Fixed price above', 'no price history: its current value is used for every hour'),
+      'Required: set an import price entity in Settings → Entities, or pick Fixed price above', 'no price history: its current value is used for every hour', _genergyPriceSkipNote(hass, ids.importSkipped)),
     row('solar', 'Solar energy', ids.solar, 'energy', false,
       'All battery charge counts as grid charge', energyHint + ': all battery charge counts as grid charge'),
     row('load', 'Home load energy', ids.load, 'energy', false,
       'Solar is assumed to charge the battery before the house, which overstates the solar share', energyHint + ': solar is assumed to charge the battery before the house'),
     ...(solarFree ? [] : [row('export', 'Export price', [ids.exportPrice].filter(Boolean), 'price', false,
-      'Solar charge counts as free', 'no price history: its current value is used for every hour')]),
+      'Solar charge counts as free', 'no price history: its current value is used for every hour', _genergyPriceSkipNote(hass, ids.exportSkipped))]),
     row('soc', 'Battery SoC history', [ids.soc].filter(Boolean), 'price', false,
       'The average is not held to what is stored', 'no SoC statistics: the average is not held to what is stored'),
     row('discharge', 'Battery discharge energy', [ids.discharge].filter(Boolean), 'energy', false,
@@ -1949,7 +2075,7 @@ function _genergyBvHours(stats, ids, factors, capKwh, nowPrices) {
 }
 
 async function _genergyFetchBatteryCost(hass, cfg) {
-  const ids = _genergyBvEntities(cfg);
+  const ids = _genergyBvEntities(cfg, hass);
   const capKwh = _genergyBatteryKwh(hass, cfg.entities || {});
   const energyIds = [ids.charge, ids.discharge, ...ids.solar, ...ids.load].filter(Boolean);
   const meanIds = [ids.importPrice, ids.exportPrice, ids.soc].filter(Boolean);
@@ -1971,7 +2097,7 @@ async function _genergyFetchBatteryCost(hass, cfg) {
 
 // Cached accessor: the last fetch result (or null while loading); onReady fires after a fetch
 function _genergyBatteryCost(hass, cfg, onReady) {
-  const ids = _genergyBvEntities(cfg);
+  const ids = _genergyBvEntities(cfg, hass);
   const key = JSON.stringify([ids, cfg.pricing?.battery_value_solar || 'export', cfg.entities?.battery_capacity_kwh || '', cfg.entities?.battery_capacity || '']);
   let entry = _genergyBvCache[key];
   if (!entry || (!entry.pending && Date.now() - entry.fetchedAt > _GENERGY_BV_TTL)) {
@@ -1994,7 +2120,7 @@ function _genergyBatteryValue(hass, cfg, onReady) {
   const reserveSet = p.battery_value_reserve !== '' && p.battery_value_reserve != null && isFinite(parseFloat(p.battery_value_reserve));
   const reserve = reserveSet ? Math.min(100, Math.max(0, parseFloat(p.battery_value_reserve))) : 0;
   const out = { mode, capKwh, soc, reserve, kwh: null, price: null, value: null, note: '', notes: [], shares: null, error: '', inputs: null };
-  const ids = _genergyBvEntities(cfg);
+  const ids = _genergyBvEntities(cfg, hass);
   const importNow = () => {
     out.price = _genergyPriceNow(hass, ids.importPrice);
     if (out.price == null) out.error = ids.importPrice ? `Import price ${ids.importPrice} is unavailable` : 'No import price entity: set one in Settings → Entities, or choose Fixed price';
@@ -2226,28 +2352,19 @@ class SigenergySettingsCard extends HTMLElement {
    * and if so, create a daily utility_meter helper via HA config flow API.
    * Returns { isCumulative, dailyEntity } where dailyEntity is the utility meter entity_id.
    */
-  async _ensureDailyMeter(sourceEntityId, meterName) {
+  async _ensureDailyMeter(sourceEntityId, meterName, { force = false } = {}) {
     if (!this._hass || !sourceEntityId) return { isCumulative: false, dailyEntity: sourceEntityId };
 
     const stateObj = this._hass.states[sourceEntityId];
     if (!stateObj) return { isCumulative: false, dailyEntity: sourceEntityId };
 
-    const stateClass = stateObj.attributes?.state_class;
-    const stateVal = parseFloat(stateObj.state);
-    const unit = stateObj.attributes?.unit_of_measurement;
-    const entityLower = sourceEntityId.toLowerCase();
-
-    // Skip entities that are already daily-resetting (name contains daily/today/day)
-    const looksDaily = entityLower.includes('daily') || entityLower.includes('_today') || entityLower.includes('summary_day');
-    if (looksDaily) return { isCumulative: false, dailyEntity: sourceEntityId };
-
-    // Act on cumulative energy sensors: state_class 'total_increasing' or 'total'
-    // with energy unit (kWh/MWh/Wh) and a cumulative value > 50 kWh (or equivalent)
-    const isEnergyUnit = unit === 'kWh' || unit === 'MWh' || unit === 'Wh';
-    const valInKwh = unit === 'MWh' ? stateVal * 1000 : unit === 'Wh' ? stateVal / 1000 : stateVal;
-    const isCumulative = (stateClass === 'total_increasing' || stateClass === 'total') && isEnergyUnit && valInKwh > 50;
-
-    if (!isCumulative) return { isCumulative: false, dailyEntity: sourceEntityId };
+    // Only lifetime counters get a daily helper: decided from whether the counter resets
+    // each day (statistics), falling back to its size when there is no history yet.
+    // `force`: the user clicked Create Daily Helper.
+    if (!force) {
+      const verdict = await _genergyIsLifetimeCounter(this._hass, sourceEntityId, meterName, this._storeGet());
+      if (!verdict.lifetime) return { isCumulative: false, dailyEntity: sourceEntityId };
+    }
 
     // Check if a daily utility meter already exists for this source
     const expectedPrefix = 'sensor.genergy_' + meterName + '_daily';
@@ -2831,6 +2948,60 @@ class SigenergySettingsCard extends HTMLElement {
 
   // Warn when a device used more energy on some day than the whole load sensor: then the
   // load cannot include it. Only that direction can be detected from the numbers.
+  // "Create Daily Helper" buttons (also the ones _checkLifetimeSlots adds later)
+  _bindDailyHelperButtons(el) {
+    el.querySelectorAll('.create-daily-helper-btn').forEach(btn => {
+      if (btn.dataset.bound) return;
+      btn.dataset.bound = '1';
+      btn.addEventListener('click', async (ev) => {
+        ev.preventDefault();
+        const key = btn.dataset.key;
+        const source = btn.dataset.source;
+        if (!key || !source) return;
+        btn.disabled = true;
+        btn.textContent = 'Creating...';
+        const meterName = key.replace('_today', '').replace('_energy', '_energy').replace('_tariff', '');
+        try {
+          const result = await this._ensureDailyMeter(source, meterName, { force: true });
+          if (result.isCumulative && result.dailyEntity) {
+            const cfg2 = this._storeGet();
+            cfg2.entities[key] = result.dailyEntity;
+            this._storeSave(cfg2);
+            // Try to force-initialize the utility meter by updating the source entity
+            try { await this._hass.callService('homeassistant', 'update_entity', { entity_id: source }); } catch(e) {}
+            btn.textContent = '✓ Created: ' + result.dailyEntity;
+            btn.style.background = '#00d4b8';
+            const infoDiv = document.createElement('div');
+            infoDiv.style.cssText = 'font-size:10px;color:#8892a4;margin-top:4px;';
+            infoDiv.textContent = 'ℹ️ Helper may show "unknown" until the source sensor updates (usually within minutes). This is normal.';
+            btn.parentElement.appendChild(infoDiv);
+            setTimeout(() => this._render(), 3000);
+          } else {
+            btn.textContent = 'Not needed (entity is already daily)';
+            btn.style.background = '#8892a4';
+          }
+        } catch (err) {
+          btn.textContent = '❌ Failed: ' + (err.message || 'Unknown error');
+          btn.style.background = '#e74c3c';
+        }
+      });
+    });
+  }
+
+  // Fill the "Lifetime entity detected" slots rendered by _entityRow
+  async _checkLifetimeSlots(el) {
+    const slots = [...el.querySelectorAll('.lifetime-slot')];
+    if (!this._hass || !slots.length) return;
+    const cfg = this._storeGet();
+    await Promise.all(slots.map(async (slot) => {
+      const id = slot.dataset.source, key = slot.dataset.key;
+      const v = await _genergyIsLifetimeCounter(this._hass, id, key, cfg);
+      if (!v.lifetime || !slot.isConnected) return;
+      slot.outerHTML = `<div style="margin:-2px 0 4px 110px;padding:6px 10px;background:rgba(255,165,0,0.1);border:1px solid rgba(255,165,0,0.3);border-radius:6px;font-size:11px;color:#ffa726;">⚠️ Not a daily counter: ${isFinite(v.kwh) ? this._esc(String(Math.round(v.kwh))) + ' kWh now, ' : ''}${this._esc(v.why)}. <button class="create-daily-helper-btn" data-key="${this._esc(key)}" data-source="${this._esc(id)}" style="background:#FF8F00;color:#fff;border:none;border-radius:4px;padding:3px 8px;cursor:pointer;font-size:11px;margin-left:6px;">Create Daily Helper</button><br><span style="font-size:10px;color:#8892a4;margin-top:3px;display:inline-block;">ℹ️ Creates a utility meter helper that resets daily. May show <b>unknown</b> until the source sensor updates (usually within minutes).</span></div>`;
+    }));
+    this._bindDailyHelperButtons(el);
+  }
+
   async _checkInLoad(el) {
     const cfg = this._storeGet(), f = cfg.features || {}, e = cfg.entities || {};
     const devs = _genergyDeviceEntities(f, e).filter(d => d.entity && _genergyDeviceInLoad(f, d.dev));
@@ -2872,20 +3043,16 @@ class SigenergySettingsCard extends HTMLElement {
         <div class="cp-header">Choose entity:</div>
         ${candidates.map(c => `<div class="candidate-item${c.disabled ? ' cand-disabled' : ''}" data-cand-id="${this._esc(c.id)}"><span class="ci-id">${this._esc(c.id)}${c.friendly_name ? ' <span class="ci-fn">(' + this._esc(c.friendly_name) + ')</span>' : ''}</span><span class="ci-val">= ${this._esc(String(c.value))}${c.unit ? ' ' + this._esc(c.unit) : ''}</span>${c.disabled ? '<span class="ci-badge">disabled</span>' : ''}</div>`).join('')}
       </div>` : '';
-    // Check if this is a daily energy field with a cumulative source — offer to create helper
+    // Daily energy field fed by a lifetime counter → offer a daily helper. Decided async
+    // (does the counter reset each day?) and filled in by _checkLifetimeSlots after render.
     let helperHTML = '';
     const dailyKeys = ['solar_energy_today','third_party_pv_energy_today','load_energy_today','battery_charge_today','battery_discharge_today','grid_import_today','grid_export_today','ev_energy_today','heat_pump_energy_today','grid_import_high_tariff','grid_import_low_tariff','grid_export_high_tariff','grid_export_low_tariff'];
-    if (id && dailyKeys.includes(key) && this._hass?.states?.[id]) {
-      const st = this._hass.states[id];
-      const sc = st?.attributes?.state_class;
-      const uom = st?.attributes?.unit_of_measurement || '';
-      const val = parseFloat(st?.state);
-      const isEnergy = uom === 'kWh' || uom === 'MWh' || uom === 'Wh';
-      const valKwh = uom === 'MWh' ? val * 1000 : uom === 'Wh' ? val / 1000 : val;
-      const isCumulative = (sc === 'total_increasing' || sc === 'total') && isEnergy && valKwh > 50;
-      if (isCumulative) {
-        helperHTML = `<div style="margin:-2px 0 4px 110px;padding:6px 10px;background:rgba(255,165,0,0.1);border:1px solid rgba(255,165,0,0.3);border-radius:6px;font-size:11px;color:#ffa726;">⚠️ Lifetime entity detected (${this._esc(String(Math.round(valKwh)))} kWh). <button class="create-daily-helper-btn" data-key="${key}" data-source="${this._esc(id)}" style="background:#FF8F00;color:#fff;border:none;border-radius:4px;padding:3px 8px;cursor:pointer;font-size:11px;margin-left:6px;">Create Daily Helper</button><br><span style="font-size:10px;color:#8892a4;margin-top:3px;display:inline-block;">ℹ️ Creates a utility meter helper that resets daily. May show <b>unknown</b> until the source sensor updates (usually within minutes).</span></div>`;
-      }
+    // EV / heat pump fields with "cumulative" on already read their daily meter
+    const f0 = this._storeGet().features || {};
+    const usesMeter = (key === 'ev_energy_today' && f0.ev_energy_is_cumulative && entities.ev_energy_daily_meter)
+      || (key === 'heat_pump_energy_today' && f0.hp_energy_is_cumulative && entities.hp_energy_daily_meter);
+    if (id && dailyKeys.includes(key) && this._hass?.states?.[id] && !usesMeter) {
+      helperHTML = `<div class="lifetime-slot" data-key="${key}" data-source="${this._esc(id)}" style="display:none;"></div>`;
     }
     const kindWarning = this._entityKindWarning(key, id);
     const warningHTML = kindWarning
@@ -2932,11 +3099,11 @@ class SigenergySettingsCard extends HTMLElement {
     if (dailyEnergyKeys.has(key) && isPower) {
       return '⚠️ This field expects daily energy (kWh), not live power (W/kW). Use an HA Energy Dashboard statistic or a daily utility_meter helper.';
     }
-    if (dailyEnergyKeys.has(key) && isEnergy && (stateClass === 'total' || stateClass === 'total_increasing')) {
-      const lower = entityId.toLowerCase();
-      if (!/(daily|today|day|tariff|genergy_.*_daily)/.test(lower)) {
-        return 'ℹ️ This looks like a lifetime energy counter. For daily Sankey totals, use a daily-reset entity or click Create Daily Helper when offered.';
-      }
+    const priceKeys = new Set(['current_import_price', 'current_export_price', 'buy_price', 'sell_price', 'nordpool', 'em_buy_price', 'em_sell_price']);
+    if (priceKeys.has(key)) {
+      const kind = _genergyPriceKind(this._hass, entityId);
+      if (kind === 'cost') return '⚠️ This field expects a price per kWh. The selected entity is a running total in ' + this._esc(unit) + ' (a cost or earnings sum), so it is ignored where a price is needed. Pick the sensor that shows the current ' + this._esc(unit) + '/kWh price.';
+      if (kind === 'other') return '⚠️ This field expects a price per kWh. The selected entity is in ' + this._esc(unit) + ', so it is ignored where a price is needed.';
     }
     if (/(^|_)soc($|_)|state_of_charge|battery_pack\d+_soc/.test(key) && unit && unit !== '%') {
       return '⚠️ This field expects a percentage SoC sensor (%).';
@@ -3250,6 +3417,9 @@ class SigenergySettingsCard extends HTMLElement {
       <div class="section">
         <div class="section-title" style="display:flex;align-items:center;">💰 Price Entities <button class="section-detect-btn" data-section="prices" title="Auto-detect price entities">🔍</button></div>
         <div style="font-size:10px;color:#666;margin-bottom:6px;">Electricity price sensors in <b>${this._esc((cfg.pricing?.currency || '€') + '/kWh')}</b> (or your local currency). Configure source integration on the Pricing tab.</div>
+        ${this._entityRow('Import Price (live)', 'current_import_price', e)}
+        ${this._entityRow('Export Price (live)', 'current_export_price', e)}
+        <div style="font-size:9px;color:#666;margin:-2px 0 6px;">The price you pay / get right now. Used first by the chart price lines, Insights and the Battery Value card; leave blank to use Buy / Sell Price. Not a cost total (€ today).</div>
         ${this._entityRow('Buy Price', 'buy_price', e)}
         ${this._entityRow('Sell Price', 'sell_price', e)}
         ${this._entityRow('Nordpool', 'nordpool', e)}
@@ -3306,10 +3476,8 @@ class SigenergySettingsCard extends HTMLElement {
             ${this._entityRow('Battery Control', 'automation_battery_control', e)}
           </div>
           <div style="margin-top:8px;">
-            <div class="section-title" style="font-size:11px;">Actual Price Entities</div>
-            <div class="toggle-desc" style="margin-bottom:4px;color:#8892a4;font-size:10px;">Live electricity prices for chart overlays and cost tracking</div>
-            ${this._entityRow('Import Price', 'current_import_price', e)}
-            ${this._entityRow('Export Price', 'current_export_price', e)}
+            <div class="section-title" style="font-size:11px;">Cost Function</div>
+            <div class="toggle-desc" style="margin-bottom:4px;color:#8892a4;font-size:10px;">Live Import / Export Price are set under 💰 Price Entities above</div>
             ${this._entityRow('MPC Cost Fun', 'mpc_cost_fun', e)}
           </div>
           <div style="margin-top:8px;">
@@ -3357,9 +3525,7 @@ class SigenergySettingsCard extends HTMLElement {
           </div>
           <div style="margin-top:8px;">
             <div class="section-title" style="font-size:11px;">Price Entities</div>
-            <div class="toggle-desc" style="margin-bottom:4px;color:#8892a4;font-size:10px;">Live electricity prices for chart overlays (shared with EMHASS)</div>
-            ${this._entityRow('Import Price', 'current_import_price', e)}
-            ${this._entityRow('Export Price', 'current_export_price', e)}
+            <div class="toggle-desc" style="margin-bottom:4px;color:#8892a4;font-size:10px;">Live Import / Export Price are set under 💰 Price Entities above</div>
             <div class="toggle-desc" style="margin-top:6px;margin-bottom:4px;color:#8892a4;font-size:10px;">HAEO price forecast entities — with <code>forecast</code> attribute for timeline table</div>
             ${this._entityRow('Import Price Forecast', 'haeo_import_price', e)}
             <div style="font-size:9px;color:#666;padding:0 0 4px 4px;">number.grid_import_price — includes forecast attribute with future import prices</div>
@@ -3673,41 +3839,7 @@ class SigenergySettingsCard extends HTMLElement {
       });
     });
 
-    // Handle "Create Daily Helper" buttons
-    el.querySelectorAll('.create-daily-helper-btn').forEach(btn => {
-      btn.addEventListener('click', async (ev) => {
-        ev.preventDefault();
-        const key = btn.dataset.key;
-        const source = btn.dataset.source;
-        if (!key || !source) return;
-        btn.disabled = true;
-        btn.textContent = 'Creating...';
-        const meterName = key.replace('_today', '').replace('_energy', '_energy').replace('_tariff', '');
-        try {
-          const result = await this._ensureDailyMeter(source, meterName);
-          if (result.isCumulative && result.dailyEntity) {
-            const cfg2 = this._storeGet();
-            cfg2.entities[key] = result.dailyEntity;
-            this._storeSave(cfg2);
-            // Try to force-initialize the utility meter by updating the source entity
-            try { await this._hass.callService('homeassistant', 'update_entity', { entity_id: source }); } catch(e) {}
-            btn.textContent = '✓ Created: ' + result.dailyEntity;
-            btn.style.background = '#00d4b8';
-            const infoDiv = document.createElement('div');
-            infoDiv.style.cssText = 'font-size:10px;color:#8892a4;margin-top:4px;';
-            infoDiv.textContent = 'ℹ️ Helper may show "unknown" until the source sensor updates (usually within minutes). This is normal.';
-            btn.parentElement.appendChild(infoDiv);
-            setTimeout(() => this._render(), 3000);
-          } else {
-            btn.textContent = 'Not needed (entity is already daily)';
-            btn.style.background = '#8892a4';
-          }
-        } catch (err) {
-          btn.textContent = '❌ Failed: ' + (err.message || 'Unknown error');
-          btn.style.background = '#e74c3c';
-        }
-      });
-    });
+    this._bindDailyHelperButtons(el);
 
     // EMS provider selector handler (None / EMHASS / HAEO)
     el.querySelectorAll('.ems-btn').forEach(btn => {
@@ -3828,6 +3960,7 @@ class SigenergySettingsCard extends HTMLElement {
       } else { this._render(); }
     }));
     this._checkInLoad(el);
+    this._checkLifetimeSlots(el);
 
     // Losses in Sankey toggle handler
     const lossesSankeyToggle = el.querySelector('[data-key="show_losses_in_sankey_toggle"]');
@@ -6545,7 +6678,7 @@ class SigenergySettingsCard extends HTMLElement {
     const hass = this._hass;
     const cur = this._esc(p.currency || '€');
     const mode = p.battery_value_mode || 'auto';
-    const ids = _genergyBvEntities(cfg);
+    const ids = _genergyBvEntities(cfg, hass);
     const cap = hass ? _genergyBatteryKwh(hass, e) : null;
     const name = (eid) => eid ? `<code>${this._esc(eid)}</code>` : '<span style="color:#e57373;">not set</span>';
     const sel = (v) => mode === v ? 'selected' : '';
@@ -6615,6 +6748,7 @@ class SigenergySettingsCard extends HTMLElement {
         <div style="display:flex;justify-content:space-between;gap:8px;"><span style="color:var(--primary-text-color,#e0e4ec);">${i.label}${i.required ? ' <span style="color:#8892a4;">(required)</span>' : ''}</span>${badge(i)}</div>
         ${i.entities.length ? `<div style="color:#8892a4;font-family:monospace;font-size:10px;">${i.entities.map(x => this._esc(x)).join(' + ')}</div>` : ''}
         ${i.effect ? `<div style="color:#8892a4;font-size:10px;">${this._esc(i.effect)}</div>` : ''}
+        ${i.warn ? `<div style="color:#ffb74d;font-size:10px;">⚠ ${this._esc(i.warn)}. Fix it in Settings → Entities → Price Entities.</div>` : ''}
       </div>`).join('')}</div>`;
   }
 
@@ -6714,6 +6848,15 @@ class SigenergySettingsCard extends HTMLElement {
   // ═══════════════════════════════════════════════════════════
 
   _buildApexSeries(e, features, cfg) {
+    // A cost total in a live-price slot would be drawn on the price axis: fall back to Buy / Sell Price
+    if (this._hass) {
+      const bad = (k) => e[k] && ['cost', 'other'].includes(_genergyPriceKind(this._hass, e[k]));
+      if (bad('current_import_price') || bad('current_export_price')) {
+        e = { ...e };
+        if (bad('current_import_price')) e.current_import_price = '';
+        if (bad('current_export_price')) e.current_export_price = '';
+      }
+    }
     const series = [];
     const chartMode = cfg.display?.chart_mode || 'detailed';
     const emsProvider = features.ems_provider || (features.emhass === true ? 'emhass' : 'none');
@@ -8911,38 +9054,80 @@ function _genergyKwhFactor(hass, eid) {
   return u === 'MWh' ? 1000 : u === 'Wh' ? 0.001 : 1;
 }
 
+// Which statistics the interval Sankey uses (issue #56):
+//  'hour'    hourly long-term statistics only
+//  '5minute' 5-minute short-term statistics for the whole day (hourly when not kept)
+//  'hybrid'  hourly, except hours in which flows change direction (battery charged AND
+//            discharged, export next to import or discharge, grid charging): those are split
+//            into their 5-minute steps, scaled to the hour's totals. Hourly netting can't tell
+//            "battery fed the EV at 16:30" from "battery exported at 16:10" (#56), while
+//            5-minute steps everywhere add 0.1 kWh counter-step noise to every hour.
+const _GENERGY_INTERVAL_MODE = 'hybrid';
+// Short-term statistics are purged with the recorder (purge_keep_days, 10 by default)
+const _GENERGY_SHORT_TERM_DAYS = 9;
+
 async function _genergyFetchIntervalFlows(hass, nodes, dateStr) {
   const real = nodes.filter(n => n.entity_id && !n.entity_id.startsWith('_'));
   const ids = [...new Set(real.flatMap(n => [n.entity_id, ...(n.add_entities || []), ...(n.subtract_entities || [])]))];
   if (!ids.length) return null;
   const start = new Date(dateStr + 'T00:00:00'), end = new Date(start.getTime() + 86400000);
-  const stats = await hass.connection.sendMessagePromise({
-    type: 'recorder/statistics_during_period', start_time: start.toISOString(), end_time: end.toISOString(),
-    statistic_ids: ids, period: 'hour', types: ['change'],
+  const fetch = (period, from = start, to = end) => hass.connection.sendMessagePromise({
+    type: 'recorder/statistics_during_period', start_time: from.toISOString(), end_time: to.toISOString(),
+    statistic_ids: ids, period, types: ['change'],
   });
+  const stats = await fetch('hour');
   // Every entity needs statistics (state_class); otherwise use the daily algorithm
   if (!stats || !ids.every(id => Array.isArray(stats[id]))) return null;
-  const byStart = {};
-  for (const n of real) {
-    for (const eid of [n.entity_id, ...(n.add_entities || [])]) {
-      const f = _genergyKwhFactor(hass, eid);
-      for (const p of stats[eid]) {
-        if (p.start >= end.getTime() || p.change == null) continue;
-        const iv = byStart[p.start] = byStart[p.start] || {};
-        iv[n.entity_id] = (iv[n.entity_id] || 0) + Math.max(0, p.change * f);
+  // Per-interval kWh per node (add / subtract entities folded in), keyed by interval start
+  const build = (st) => {
+    const byStart = {};
+    for (const n of real) {
+      for (const [eid, sign] of [[n.entity_id, 1], ...(n.add_entities || []).map(x => [x, 1]), ...(n.subtract_entities || []).map(x => [x, -1])]) {
+        const f = _genergyKwhFactor(hass, eid);
+        for (const p of st[eid] || []) {
+          if (p.start >= end.getTime() || p.change == null) continue;
+          const iv = byStart[p.start] = byStart[p.start] || {};
+          iv[n.entity_id] = (iv[n.entity_id] || 0) + sign * Math.max(0, p.change * f);
+        }
       }
     }
-    for (const eid of n.subtract_entities || []) {
-      const f = _genergyKwhFactor(hass, eid);
-      for (const p of stats[eid]) {
-        if (p.start >= end.getTime() || p.change == null) continue;
-        const iv = byStart[p.start] = byStart[p.start] || {};
-        iv[n.entity_id] = (iv[n.entity_id] || 0) - Math.max(0, p.change * f);
-      }
-    }
+    Object.values(byStart).forEach(iv => { for (const k in iv) if (iv[k] < 0) iv[k] = 0; });
+    return byStart;
+  };
+  const hourly = build(stats);
+  const byId = (id) => nodes.find(n => n.id === id)?.entity_id;
+  const bc = byId('bat_c'), bd = byId('bat_d'), gi = byId('grid_i'), ge = byId('grid_e');
+  const has = (iv, eid) => !!eid && (iv[eid] || 0) >= 0.05;
+  const mixed = (iv) => (has(iv, bc) && has(iv, bd)) || (has(iv, ge) && has(iv, bd))
+    || (has(iv, ge) && has(iv, gi)) || (has(iv, gi) && has(iv, bc));
+  // 5-minute statistics only where they are used: the whole day ('5minute'), or the span
+  // of the mixed hours ('hybrid'; none on many days, then no extra query at all)
+  const want = _GENERGY_INTERVAL_MODE === '5minute' ? Object.keys(hourly).map(Number)
+    : _GENERGY_INTERVAL_MODE === 'hybrid' ? Object.keys(hourly).filter(k => mixed(hourly[k])).map(Number) : [];
+  let fine = null;
+  if (want.length && Date.now() - start.getTime() < _GENERGY_SHORT_TERM_DAYS * 86400000) {
+    try {
+      const five = await fetch('5minute', new Date(Math.min(...want)), new Date(Math.min(end.getTime(), Math.max(...want) + 3600000)));
+      if (five && ids.every(id => Array.isArray(five[id]) && five[id].length)) fine = build(five);
+    } catch (e) { /* no short-term statistics: hourly */ }
   }
-  Object.values(byStart).forEach(iv => { for (const k in iv) if (iv[k] < 0) iv[k] = 0; });
-  const intervals = Object.keys(byStart).sort((a, b) => a - b).map(k => byStart[k]);
+  const intervals = [];
+  for (const k of Object.keys(hourly).sort((a, b) => a - b)) {
+    const hiv = hourly[k], t0 = +k;
+    const split = fine && (_GENERGY_INTERVAL_MODE === '5minute' || mixed(hiv));
+    const subs = split ? Object.keys(fine).filter(x => x >= t0 && x < t0 + 3600000).sort((a, b) => a - b).map(x => ({ ...fine[x] })) : [];
+    if (!subs.length) { intervals.push(hiv); continue; }
+    // Keep the hour's totals (long-term statistics are the reference): scale each node's
+    // 5-minute steps to its hourly value; energy with no 5-minute step goes in one extra step
+    const rest = {};
+    for (const eid of Object.keys(hiv)) {
+      const sum = subs.reduce((a, iv) => a + (iv[eid] || 0), 0);
+      if (sum > 1e-9) subs.forEach(iv => { if (iv[eid]) iv[eid] *= hiv[eid] / sum; });
+      else if (hiv[eid] > 0) rest[eid] = hiv[eid];
+    }
+    intervals.push(...subs);
+    if (Object.keys(rest).length) intervals.push(rest);
+  }
   const statTotals = {};
   intervals.forEach(iv => Object.entries(iv).forEach(([k, v]) => { statTotals[k] = (statTotals[k] || 0) + v; }));
   return { intervals, statTotals };

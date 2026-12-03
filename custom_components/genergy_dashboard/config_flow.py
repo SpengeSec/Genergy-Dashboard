@@ -7,7 +7,7 @@ from typing import Any
 import voluptuous as vol
 
 from homeassistant import config_entries
-from homeassistant.core import callback
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.selector import (
     EntitySelector,
     EntitySelectorConfig,
@@ -219,20 +219,27 @@ def _extras_schema(defaults: dict[str, Any] | None = None) -> vol.Schema:
     )
 
 
-def _merge_feature_defaults(data: dict[str, Any]) -> dict[str, Any]:
+def _merge_feature_defaults(
+    data: dict[str, Any], hass: HomeAssistant | None = None
+) -> dict[str, Any]:
     """Merge EMHASS/Solcast default entity names when features are enabled.
 
-    Only sets keys that are not already configured by the user.
+    Only sets keys that are not already configured by the user, and (when hass
+    is given) only names that exist: a default pointing at someone else's
+    sensor of the same name would otherwise land in the wrong slot.
     """
+    def _fill(defaults: dict[str, str]) -> None:
+        for key, val in defaults.items():
+            if hass is not None and hass.states.get(val) is None:
+                continue
+            data.setdefault(key, val)
+
     if data.get(CONF_FEATURE_EMHASS):
-        for key, val in EMHASS_DEFAULTS.items():
-            data.setdefault(key, val)
+        _fill(EMHASS_DEFAULTS)
     if data.get(CONF_FEATURE_SOLCAST):
-        for key, val in SOLCAST_DEFAULTS.items():
-            data.setdefault(key, val)
+        _fill(SOLCAST_DEFAULTS)
     if data.get(CONF_FEATURE_EM):
-        for key, val in EM_DEFAULTS.items():
-            data.setdefault(key, val)
+        _fill(EM_DEFAULTS)
     return data
 
 
@@ -305,7 +312,7 @@ class GenergyDashboardConfigFlow(
         if user_input is not None:
             self._data.update(user_input)
             # Merge EMHASS/Solcast defaults based on feature toggles
-            _merge_feature_defaults(self._data)
+            _merge_feature_defaults(self._data, self.hass)
             return self.async_create_entry(
                 title="Genergy Dashboard",
                 data=self._data,
@@ -359,7 +366,7 @@ class GenergyDashboardOptionsFlow(config_entries.OptionsFlow):
     ) -> config_entries.ConfigFlowResult:
         if user_input is not None:
             self._data.update(user_input)
-            _merge_feature_defaults(self._data)
+            _merge_feature_defaults(self._data, self.hass)
             return self.async_create_entry(
                 title="Genergy Dashboard",
                 data=self._data,

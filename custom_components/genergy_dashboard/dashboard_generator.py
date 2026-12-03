@@ -198,7 +198,19 @@ def _apply_feature_toggles(dashboard: dict, config: dict[str, Any]) -> dict:
         CONF_FEATURE_DUAL_TARIFF,
         CONF_GRID_IMPORT_HIGH_TARIFF, CONF_GRID_IMPORT_LOW_TARIFF,
         CONF_GRID_EXPORT_HIGH_TARIFF, CONF_GRID_EXPORT_LOW_TARIFF,
+        CONF_FEATURE_EMHASS, CONF_FEATURE_HAEO, CONF_FEATURE_EM,
     )
+
+    # The template says emhass: true; follow the setup choice instead, or every new
+    # install opens with EMHASS selected as its EMS
+    if config.get(CONF_FEATURE_HAEO):
+        ems_provider = "haeo"
+    elif config.get(CONF_FEATURE_EMHASS):
+        ems_provider = "emhass"
+    elif config.get(CONF_FEATURE_EM):
+        ems_provider = "energy_manager"
+    else:
+        ems_provider = "none"
 
     ev_enabled = config.get(CONF_FEATURE_EV, False)
     hp_enabled = config.get(CONF_FEATURE_HEAT_PUMP, False)
@@ -224,6 +236,9 @@ def _apply_feature_toggles(dashboard: dict, config: dict[str, Any]) -> dict:
             if "_sigenergy_config" in obj:
                 sc = obj["_sigenergy_config"]
                 entities = sc.get("entities", {})
+                sc_features = sc.setdefault("features", {})
+                sc_features["emhass"] = ems_provider == "emhass"
+                sc_features["ems_provider"] = ems_provider
 
                 # 3-phase voltage: add L2/L3 entity references
                 if three_phase:
