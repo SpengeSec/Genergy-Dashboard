@@ -1,5 +1,5 @@
 /**
- * Sigenergy House Card v3.17.0 — Lit Element Custom Card for Home Assistant
+ * Sigenergy House Card v3.18.0 — Lit Element Custom Card for Home Assistant
  * Replaces YAML button-card approach with proper SVG-based energy flow visualization.
  *
  * Architecture:
@@ -55,6 +55,7 @@ const DEFAULT_CONFIG = {
     ev_vehicle_power_threshold: 100,
     two_ev_garage: false,
     heat_pump: false,
+    gateway: false,
     grid: true,
     hide_cables: false,
     battery_runtime: true,
@@ -103,6 +104,7 @@ const DEFAULT_CONFIG = {
     heatpump: { x: 850, y: 350, w: 250, h: 250, color: '#e67e22', label: 'HEAT PUMP' },
   },
   label_positions: {},
+  custom_lines: [],
   swap_battery_colors: false,
   ev_charger_label: "",
 };
@@ -161,6 +163,22 @@ const LABELS = {
   ac:      { top: "33%", left: "1%",   entity: "ev_charger_power",   label: "AC CHARGER",   color: "ev" },
   heatpump:{ top: "43%", left: "78%",  entity: "heat_pump_power",    label: "HEAT PUMP",    color: "heat_pump" },
 };
+
+// ─── Movable wall layers ─────────────────────────────────────────────────────
+// sigenstor_home.png, ammeter_home.png and Gateway.png are full-canvas overlays, so each
+// one moves with a translate (in % of the canvas). cx/cy = the device's baked centre in
+// the PNG (% of the canvas), where the drag handle sits before any offset.
+const WALL_LAYERS = {
+  battery_stack: { key: 'battery_stack_position', cx: 46.1, cy: 67.8, icon: '🔋', title: 'Drag the battery stack' },
+  ammeter:       { key: 'ammeter_position',       cx: 59.7, cy: 67.3, icon: '📟', title: 'Drag the energy meter' },
+  gateway:       { key: 'gateway_position',       cx: 61.9, cy: 67.8, icon: '🛡️', title: 'Drag the gateway' },
+};
+// With the gateway shown and no saved meter position, the meter steps left so the gateway
+// (drawn where the artwork puts it) doesn't cover it.
+const AMMETER_GATEWAY_OFFSET = { tx: -4.3, ty: -1.0 };
+
+// Colours for user-defined power lines without their own colour.
+const CUSTOM_LINE_COLORS = ['#00bcd4', '#b388ff', '#ffc107', '#8bc34a', '#ff7043', '#90a4ae'];
 
 // ─── Card Class ──────────────────────────────────────────────────────────────
 // Container width (px) at which heat-pump perspective values are interpreted
@@ -231,6 +249,11 @@ class SigenergyHouseCard extends LitElement {
       const d = configPaths[name] || defaultD;
       this._editPaths[name] = this._parsePath(d);
     }
+    // User-defined power lines: geometry lives in the same paths map, keyed custom_<id>.
+    this._customLines.forEach((l, i) => {
+      const key = this._customLineKey(l);
+      this._editPaths[key] = this._parsePath(configPaths[key] || this._customLineDefaultPath(i));
+    });
     this._dragging = null;
   }
 
@@ -276,6 +299,114 @@ class SigenergyHouseCard extends LitElement {
 
   get _isAssetEditMode() {
     return this._config.edit_assets === true;
+  }
+
+  // ── Gateway / movable wall layers ────────────────────────────────────────
+  get _showGateway() { return !!this._config.features?.gateway; }
+
+  // Current offset of a wall layer, in % of the canvas.
+  _wallOffset(name) {
+    const p = this._config[WALL_LAYERS[name].key];
+    if (p && (p.tx != null || p.ty != null)) {
+      return { tx: parseFloat(p.tx) || 0, ty: parseFloat(p.ty) || 0 };
+    }
+    if (name === 'ammeter' && this._showGateway) return { ...AMMETER_GATEWAY_OFFSET };
+    return { tx: 0, ty: 0 };
+  }
+
+  _wallStyle(name) {
+    const o = this._wallOffset(name);
+    return (o.tx || o.ty) ? `transform: translate(${o.tx}%, ${o.ty}%);` : '';
+  }
+
+  _wallHandleStyle(name) {
+    const o = this._wallOffset(name);
+    const L = WALL_LAYERS[name];
+    return `left:${(L.cx + o.tx).toFixed(1)}%;top:${(L.cy + o.ty).toFixed(1)}%;`;
+  }
+
+  // The SoC ring sits on the battery stack, so it moves with it (in SVG units).
+  _ringOffset() {
+    const o = this._wallOffset('battery_stack');
+    return { x: o.tx * VB_W / 100, y: o.ty * VB_H / 100 };
+  }
+
+  _onWallDragStart(e, name) {
+    if (!this._isAssetEditMode) return;
+    e.preventDefault(); e.stopPropagation();
+    const container = this.shadowRoot.querySelector('.house-container');
+    if (!container) return;
+    const rect = container.getBoundingClientRect();
+    const key = WALL_LAYERS[name].key;
+    const start = this._wallOffset(name);
+    const sx = e.clientX, sy = e.clientY;
+    const onMove = (ev) => {
+      const tx = Math.max(-60, Math.min(60, start.tx + (ev.clientX - sx) / rect.width * 100));
+      const ty = Math.max(-60, Math.min(40, start.ty + (ev.clientY - sy) / rect.height * 100));
+      this._config = { ...this._config, [key]: { tx: tx.toFixed(1) + '%', ty: ty.toFixed(1) + '%' } };
+      this.requestUpdate();
+    };
+    const onUp = () => { window.removeEventListener('pointermove', onMove); window.removeEventListener('pointerup', onUp); };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  }
+
+  _onResetWallLayers() {
+    const upd = {};
+    for (const L of Object.values(WALL_LAYERS)) upd[L.key] = {};
+    this._config = { ...this._config, ...upd };
+    this.requestUpdate();
+  }
+
+  // ── User-defined power lines ─────────────────────────────────────────────
+  get _customLines() {
+    const arr = Array.isArray(this._config.custom_lines) ? this._config.custom_lines : [];
+    return arr.filter(l => l && l.id);
+  }
+
+  _customLineKey(l) { return `custom_${l.id}`; }
+
+  _customLineColor(l, i) {
+    return l.color || CUSTOM_LINE_COLORS[i % CUSTOM_LINE_COLORS.length];
+  }
+
+  // A short stub from the house junction, fanned out so several lines don't overlap.
+  // Users draw the real route in the Cable Path Editor.
+  _customLineDefaultPath(i) {
+    const k = i % 6;
+    return `M 540 ${605 + k * 8} L ${640 + k * 30} ${650 + k * 10} L ${640 + k * 30} ${790 + k * 6}`;
+  }
+
+  // Default label spot: the empty ground under the garage, clear of the built-in labels.
+  _customLabelDefault(i) {
+    const k = i % 6;
+    return { top: `${76 + (k % 3) * 7}%`, left: `${2 + Math.floor(k / 3) * 14}%` };
+  }
+
+  _customLinePower(l) { return l.entity ? this._toWatts(l.entity) : 0; }
+
+  _renderCustomLabel(l, i) {
+    const key = this._customLineKey(l);
+    const color = this._customLineColor(l, i);
+    const w = this._customLinePower(l);
+    const st = l.entity && this.hass?.states?.[l.entity];
+    const unavailable = !st || st.state === 'unavailable' || st.state === 'unknown';
+    const primary = unavailable ? '—' : this._formatPower(Math.abs(w), l.entity);
+    const labelPos = this._config.label_positions?.[key] || this._customLabelDefault(i);
+    const _isInteractive = this._config.features?.interactive_house && !this._isAnyEditMode && !!l.entity;
+    const onClick = _isInteractive ? (e) => {
+      e.stopPropagation();
+      this.dispatchEvent(new CustomEvent('hass-more-info', { bubbles: true, composed: true, detail: { entityId: l.entity } }));
+    } : null;
+    return html`
+      <div class="label ${_isInteractive ? 'interactive' : ''} ${this._isLabelEditMode ? 'label-editing' : ''}"
+           style="top: ${labelPos.top}; left: ${labelPos.left};"
+           @pointerdown="${(e) => this._onLabelDragStart(e, key, this._customLabelDefault(i))}"
+           @click="${onClick}">
+        <div class="label-primary" style="color: ${color}">${primary}</div>
+        <div class="label-secondary">${(l.name || 'Power line').toUpperCase()}</div>
+      </div>
+    `;
   }
 
   _getEditPath(name) {
@@ -654,6 +785,7 @@ class SigenergyHouseCard extends LitElement {
   }
   get _sigenstorImage() { return `${this._config.image_path}/sigenstor_home.png`; }
   get _ammeterImage() { return `${this._config.image_path}/ammeter_home.png`; }
+  get _gatewayImage() { return `${this._config.image_path}/Gateway.png`; }
   get _acChargerImage() { return `${this._config.image_path}/ac_charger_bg.png`; }
   get _heatPumpImage() {
     const style = this._config.hp_image_style || 'outdoor';
@@ -680,6 +812,7 @@ class SigenergyHouseCard extends LitElement {
     if (this._config.features.heat_pump) {
       pathNames.push('heat_pump');
     }
+    this._customLines.forEach(l => pathNames.push(this._customLineKey(l)));
 
     return pathNames.map(name => {
       const d = this._getEditPath(name);
@@ -750,6 +883,12 @@ class SigenergyHouseCard extends LitElement {
       ${this._showEvCharger ? this._renderComet(this._getEditPath('ev'), c.ev, this._isEvCharging, true, 2.5) : ""}
       ${this._twoEvGarage && this._showEv2Vehicle ? this._renderComet(this._getEditPath('ev2'), c.ev, this._ev2Power > 5, true, 2.5) : ""}
       ${this._config.features.heat_pump ? this._renderComet(this._getEditPath('heat_pump'), c.heat_pump, this._isHeatPumpActive, false, 2.5) : ""}
+      ${this._customLines.map((l, i) => {
+        // Drawn from the house outwards: positive power (consumption) flows out along the
+        // line, negative power (e.g. a generator) flows back towards the house.
+        const w = this._customLinePower(l);
+        return this._renderComet(this._getEditPath(this._customLineKey(l)), this._customLineColor(l, i), Math.abs(w) > 5, w < 0, 2.5);
+      })}
     `;
   }
 
@@ -759,8 +898,9 @@ class SigenergyHouseCard extends LitElement {
   _renderSocRing() {
     const soc = this._batterySoc;
     const color = this._socRingColor(soc);
-    const cx = this._config.soc_ring_cx || 505;
-    const cy = this._config.soc_ring_cy || 615;
+    const _ro = this._ringOffset();
+    const cx = (this._config.soc_ring_cx || 505) + _ro.x;
+    const cy = (this._config.soc_ring_cy || 615) + _ro.y;
     const r = this._config.soc_ring_r || 28;
     const skewX = this._config.soc_ring_skew_x || 0;
     const skewY = this._config.soc_ring_skew_y || 0;
@@ -829,7 +969,7 @@ class SigenergyHouseCard extends LitElement {
     const active = this._activePath;
     for (const [name, points] of Object.entries(this._editPaths)) {
       if (hidden.has(name)) continue;
-      const color = pathColors[name] || '#fff';
+      const color = pathColors[name] || this._pathColor(name);
       const isActive = name === active;
       const d = this._pointsToPath(points);
       handles.push(svg`
@@ -856,7 +996,10 @@ class SigenergyHouseCard extends LitElement {
 
     // ── SoC Ring editor handle ──────────────────────────────────────────────
     if (!hidden.has('soc_ring')) {
-    const ring = this._editRing || { cx: 498, cy: 585, r: 32, skewX: 0, skewY: 0 };
+    const _ring0 = this._editRing || { cx: 498, cy: 585, r: 32, skewX: 0, skewY: 0 };
+    const _ro = this._ringOffset();
+    // Shown where it renders: on the (possibly moved) battery stack.
+    const ring = { ..._ring0, cx: _ring0.cx + _ro.x, cy: _ring0.cy + _ro.y };
     const ringColor = '#00d4b8';
     const skX = ring.skewX || 0;
     const skY = ring.skewY || 0;
@@ -966,11 +1109,14 @@ class SigenergyHouseCard extends LitElement {
   _onRingDragStart(e, mode) {
     e.preventDefault();
     e.stopPropagation();
-    const startPt = this._svgPoint(e);
+    // The editor draws the ring shifted by the battery stack offset; work in stored coords.
+    const _ro = this._ringOffset();
+    const _pt = (ev) => { const p = this._svgPoint(ev); return { x: p.x - _ro.x, y: p.y - _ro.y }; };
+    const startPt = _pt(e);
     const startRing = { ...this._editRing };
 
     const onMove = (ev) => {
-      const svgPt = this._svgPoint(ev);
+      const svgPt = _pt(ev);
       if (mode === 'center') {
         // Move the ring center
         const x = Math.round(svgPt.x / 5) * 5;
@@ -1029,7 +1175,15 @@ class SigenergyHouseCard extends LitElement {
 
   _pathColor(name) {
     const c = {solar:'#F0D850',home:'#3498db',battery:'#2ecc71',grid:'#e74c3c',ev:'#ff69b4',ev2:'#D4605A',heat_pump:'#e67e22'};
-    return c[name] || '#fff';
+    if (c[name]) return c[name];
+    const i = this._customLines.findIndex(l => this._customLineKey(l) === name);
+    return i >= 0 ? this._customLineColor(this._customLines[i], i) : '#fff';
+  }
+
+  // Button text in the Cable Path Editor: custom lines show their name, not custom_<id>.
+  _pathLabel(name) {
+    const l = this._customLines.find(x => this._customLineKey(x) === name);
+    return l ? (l.name || 'Power line') : name;
   }
 
   _setActivePath(name) {
@@ -1407,14 +1561,14 @@ class SigenergyHouseCard extends LitElement {
     navigator.clipboard?.writeText(text);
   }
 
-  _onLabelDragStart(e, key) {
+  _onLabelDragStart(e, key, fallback) {
     if (!this._isLabelEditMode) return;
     e.preventDefault();
     e.stopPropagation();
     const container = this.shadowRoot.querySelector('.house-container');
     if (!container) return;
     const rect = container.getBoundingClientRect();
-    const current = this._config.label_positions?.[key] || LABELS[key] || {};
+    const current = this._config.label_positions?.[key] || LABELS[key] || fallback || {};
     const startLeft = parseFloat(current.left) || 0;
     const startTop = parseFloat(current.top) || 0;
     this._labelDragging = { key, rect, startX: e.clientX, startY: e.clientY, startLeft, startTop };
@@ -1581,6 +1735,9 @@ class SigenergyHouseCard extends LitElement {
         heat_pump_position: this._config.heat_pump_position || {},
         ev_charger_position: this._config.ev_charger_position || {},
         ev2_charger_position: this._config.ev2_charger_position || {},
+        battery_stack_position: this._config.battery_stack_position || {},
+        ammeter_position: this._config.ammeter_position || {},
+        gateway_position: this._config.gateway_position || {},
         hass: this.hass,
       },
     }));
@@ -1589,7 +1746,12 @@ class SigenergyHouseCard extends LitElement {
   }
 
   _onCopyAssets() {
-    const pos = this._config.heat_pump_position || {};
+    const pos = {
+      heat_pump_position: this._config.heat_pump_position || {},
+      battery_stack_position: this._config.battery_stack_position || {},
+      ammeter_position: this._config.ammeter_position || {},
+      gateway_position: this._config.gateway_position || {},
+    };
     const text = JSON.stringify(pos, null, 2);
     const copyFallback = (s) => { const ta = document.createElement('textarea'); ta.value = s; ta.style.position='fixed'; ta.style.left='-9999px'; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); document.body.removeChild(ta); };
     try { navigator.clipboard?.writeText(text).catch(() => copyFallback(text)); } catch(e) { copyFallback(text); }
@@ -1787,8 +1949,17 @@ class SigenergyHouseCard extends LitElement {
                @error="${(e) => e.target.style.display = 'none'}" />
 
           <img class="layer-img" src="${this._baseImage}" />
-          <img class="layer-img" src="${this._sigenstorImage}" />
-          <img class="layer-img" src="${this._ammeterImage}" />
+          <img class="layer-img" src="${this._sigenstorImage}" style="${this._wallStyle('battery_stack')}" />
+          <img class="layer-img" src="${this._ammeterImage}" style="${this._wallStyle('ammeter')}" />
+          ${this._showGateway ? html`<img class="layer-img" src="${this._gatewayImage}"
+            style="${this._wallStyle('gateway')}"
+            @error="${(e) => e.target.style.display = 'none'}" />` : ''}
+          ${this._isAssetEditMode ? Object.entries(WALL_LAYERS)
+            .filter(([name]) => name !== 'gateway' || this._showGateway)
+            .map(([name, L]) => html`<div
+              class="charger-handle wall-handle" title="${L.title}"
+              style="${this._wallHandleStyle(name)}"
+              @pointerdown="${(e) => this._onWallDragStart(e, name)}">${L.icon}</div>`) : ''}
           ${this._showEvCharger && !this._twoEvGarage ? html`<img class="layer-img" src="${this._acChargerImage}" />` : ''}
           ${this._twoEvGarage && this._showEvCharger ? html`<img
             class="layer-img charger-img" src="${this._acChargerImage}"
@@ -1846,6 +2017,7 @@ class SigenergyHouseCard extends LitElement {
           ${!_isModal ? this._renderLabel("ev2") : ''}
           ${!_isModal ? this._renderLabel("ac") : ''}
           ${!_isModal ? this._renderLabel("heatpump") : ''}
+          ${!_isModal ? this._customLines.map((l, i) => this._renderCustomLabel(l, i)) : ''}
           ${!_isModal ? this._renderWeather() : ''}
         </div>
         ${_isModal ? html`
@@ -1862,7 +2034,7 @@ class SigenergyHouseCard extends LitElement {
                               style="--vis-color: ${c}"
                               @click="${() => this._toggleEditorPath(name)}">
                         <span class="vis-dot" style="background: ${vis ? c : '#555'}"></span>
-                        ${name}
+                        ${this._pathLabel(name)}
                       </button>`;
                   })}
                   <button class="vis-btn ${!_hidden.has('soc_ring') ? '' : 'vis-off'}"
@@ -1884,7 +2056,7 @@ class SigenergyHouseCard extends LitElement {
                               style="--vis-color: ${c}"
                               @click="${() => this._setActivePath(name)}">
                         <span class="vis-dot" style="background: ${c}"></span>
-                        ${name}
+                        ${this._pathLabel(name)}
                         ${active ? html`<span class="draw-indicator">✎</span>` : ''}
                       </button>`;
                   })}
@@ -1898,7 +2070,7 @@ class SigenergyHouseCard extends LitElement {
               <span class="editor-sep"></span>
               ${Object.keys(this._editPaths).filter(n => !_hidden.has(n)).map(name => html`
                 <span class="path-controls">
-                  <span class="path-name" style="color: ${this._pathColor(name)}">${name}</span>
+                  <span class="path-name" style="color: ${this._pathColor(name)}">${this._pathLabel(name)}</span>
                   <button class="sm-btn" data-path="${name}" @click="${this._onAddPoint}">+pt</button>
                   <button class="sm-btn" data-path="${name}" @click="${this._onRemovePoint}">-pt</button>
                 </span>
@@ -1924,11 +2096,11 @@ class SigenergyHouseCard extends LitElement {
               <button class="copy-btn" @click="${this._onCopyZones}">Copy Zones</button>
             </div>
           </div>
-        ` : this._isAssetEditMode && this._config.features.heat_pump ? html`
+        ` : this._isAssetEditMode ? html`
           <div class="editor-panel">
-            <div class="editor-title">Heat Pump Asset Editor</div>
-            <div class="editor-hint">Drag the heat pump image to reposition. Sliders adjust size and perspective.</div>
-            <div style="display:grid;gap:8px;margin:10px 0;">
+            <div class="editor-title">Asset Position Editor</div>
+            <div class="editor-hint">Drag the 🔋 battery stack, 📟 energy meter${this._showGateway ? ', 🛡️ gateway' : ''}${this._twoEvGarage && this._showEvCharger ? ', 🔌 chargers' : ''}${this._config.features.heat_pump ? ' or the heat pump image (the sliders set its size and perspective)' : ''}. The SoC ring moves with the battery stack; reroute the cables in the Cable Path Editor.</div>
+            ${this._config.features.heat_pump ? html`<div style="display:grid;gap:8px;margin:10px 0;">
               <label style="font-size:11px;color:#8892a4;display:flex;flex-direction:column;gap:2px;">
                 Width: ${parseFloat(this._config.heat_pump_position?.width ?? 10).toFixed(1)}%
                 <input type="range" min="3" max="25" step="0.5"
@@ -1959,9 +2131,10 @@ class SigenergyHouseCard extends LitElement {
                   value="${this._config.heat_pump_position?.rotateZ ?? -1}"
                   @input="${(e) => this._onHpSlider('rotateZ', parseInt(e.target.value))}" style="width:100%" />
               </label>
-            </div>
+            </div>` : ''}
             <div class="editor-actions">
               <button class="apply-btn apply-asset-btn" @click="${this._onApplyAssets}">✓ Save Position</button>
+              <button class="copy-btn" @click="${this._onResetWallLayers}" title="Put the battery stack, meter and gateway back in their default spots (Save to keep)">Reset Stack / Meter / Gateway</button>
               <button class="copy-btn copy-asset-btn" @click="${this._onCopyAssets}">Copy Config</button>
             </div>
           </div>
@@ -2064,6 +2237,7 @@ class SigenergyHouseCard extends LitElement {
         box-shadow: 0 2px 6px rgba(0, 0, 0, 0.5);
       }
       .charger-handle:active { cursor: grabbing; }
+      .wall-handle { background: rgba(0, 150, 136, 0.92); z-index: 13; }
 
       .flow-svg {
         position: absolute;
@@ -2559,7 +2733,7 @@ window.customCards.push({
 });
 
 console.info(
-  "%c SIGENERGY-HOUSE-CARD %c v3.17.0 ",
+  "%c SIGENERGY-HOUSE-CARD %c v3.18.0 ",
   "color: white; background: #00d4b8; font-weight: bold; padding: 2px 6px; border-radius: 3px 0 0 3px;",
   "color: #00d4b8; background: #1a1f2e; font-weight: bold; padding: 2px 6px; border-radius: 0 3px 3px 0;"
 );

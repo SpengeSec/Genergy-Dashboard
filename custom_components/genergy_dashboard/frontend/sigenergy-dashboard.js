@@ -1,5 +1,5 @@
 /**
- * Genergy Dashboard v2.31.1 — Bundled Distribution
+ * Genergy Dashboard v2.32.0 — Bundled Distribution
  * 
  * Self-contained Lit Element cards for Home Assistant.
  * No build step required — loads directly as an ES module.
@@ -189,6 +189,7 @@ const DEFAULT_CONFIG = {
     ev_show_panel: true,
     ev_show_labels: true,
     heat_pump: false,
+    gateway: false,
     grid_connection: true,
     hide_cables: false,
     battery_packs: 0,
@@ -230,6 +231,10 @@ const DEFAULT_CONFIG = {
   click_zones: {},
   label_positions: {},
   heat_pump_position: null,
+  battery_stack_position: null,
+  ammeter_position: null,
+  gateway_position: null,
+  custom_lines: [],
   smart_load_sections: [],
   pricing: {
     source: 'custom',
@@ -1707,16 +1712,20 @@ document.addEventListener('genergy-label-editor-save', async (e) => {
   }
 });
 
+const _GENERGY_WALL_POS_KEYS = ['battery_stack_position', 'ammeter_position', 'gateway_position'];
 document.addEventListener('genergy-asset-position-save', async (e) => {
   const pos = e.detail?.heat_pump_position;
   const evPos = e.detail?.ev_charger_position;
   const ev2Pos = e.detail?.ev2_charger_position;
-  if (!pos && !evPos && !ev2Pos) return;
+  const wall = {};
+  for (const k of _GENERGY_WALL_POS_KEYS) if (e.detail?.[k]) wall[k] = e.detail[k];
+  if (!pos && !evPos && !ev2Pos && !Object.keys(wall).length) return;
   const store = window.SigenergyConfig;
   const cfg = store?.get?.() || {};
   if (pos) cfg.heat_pump_position = pos;
   if (evPos) cfg.ev_charger_position = evPos;
   if (ev2Pos) cfg.ev2_charger_position = ev2Pos;
+  Object.assign(cfg, wall);
   store?.save?.(cfg);
   const hass = e.detail?.hass || store?._hass;
   if (!hass?.callWS) return;
@@ -1728,6 +1737,7 @@ document.addEventListener('genergy-asset-position-save', async (e) => {
         if (pos) obj.heat_pump_position = pos;
         if (evPos) obj.ev_charger_position = evPos;
         if (ev2Pos) obj.ev2_charger_position = ev2Pos;
+        Object.assign(obj, wall);
         obj.edit_assets = false;
         return true;
       }
@@ -2408,6 +2418,68 @@ class SigenergySettingsCard extends HTMLElement {
       return `${num.toFixed(decimals)}${u ? ' ' + u : ''}`;
     }
     return `${raw}${u ? ' ' + u : ''}`;
+  }
+
+  // ── Extra (user-defined) power lines on the house card ─────────────────────
+  static get CUSTOM_LINE_COLORS() { return ['#00bcd4', '#b388ff', '#ffc107', '#8bc34a', '#ff7043', '#90a4ae']; }
+
+  _renderCustomLinesSection(cfg) {
+    const lines = Array.isArray(cfg.custom_lines) ? cfg.custom_lines : [];
+    const pal = SigenergySettingsCard.CUSTOM_LINE_COLORS;
+    const states = this._hass?.states || {};
+    const powerIds = Object.keys(states).filter(id => id.startsWith('sensor.') &&
+      /^(W|kW|MW)$/.test(states[id]?.attributes?.unit_of_measurement || '')).sort();
+    const inputStyle = 'background:var(--card-background-color,#1a1f2e);color:var(--primary-text-color,#e0e6f0);border:1px solid var(--divider-color,#2d3451);border-radius:6px;padding:4px 6px;font-size:11px;';
+    const rows = lines.map((l, i) => {
+      const st = l.entity ? states[l.entity] : null;
+      const unit = st?.attributes?.unit_of_measurement || '';
+      const warn = !l.entity ? 'Pick a power sensor (W or kW).'
+        : !st ? 'Entity not found.'
+        : !/^(W|kW|MW)$/.test(unit) ? `This entity is in ${this._esc(unit || 'no unit')}; a power sensor in W or kW is expected.` : '';
+      return `
+        <div class="cl-row" style="display:grid;grid-template-columns:1fr 1.6fr 34px 30px;gap:6px;align-items:center;margin-top:6px;">
+          <input class="cl-field" data-idx="${i}" data-field="name" type="text" value="${this._esc(l.name || '')}" placeholder="Name, e.g. Hot water" style="${inputStyle}" />
+          <input class="cl-field" data-idx="${i}" data-field="entity" type="text" list="cl-power-entities" value="${this._esc(l.entity || '')}" placeholder="sensor.…_power" style="${inputStyle}" />
+          <input class="cl-field" data-idx="${i}" data-field="color" type="color" value="${this._esc(l.color || pal[i % pal.length])}" title="Line colour" style="width:34px;height:26px;padding:0;border:none;background:none;cursor:pointer;" />
+          <button class="cl-remove" data-idx="${i}" title="Remove this line" style="height:26px;background:rgba(231,76,60,0.12);border:1px solid rgba(231,76,60,0.35);border-radius:6px;color:#e74c3c;cursor:pointer;">✕</button>
+        </div>
+        ${warn ? `<div style="font-size:10px;color:#f39c12;padding:2px 0 0 4px;">⚠️ ${warn}</div>` : ''}`;
+    }).join('');
+    return `
+      <div class="section">
+        <div class="section-title">〰️ Extra Power Lines</div>
+        <div style="font-size:10px;color:#666;margin-bottom:6px;line-height:1.45;">Add your own flow lines to the house card, e.g. a Shelly-monitored hot water tank or a pool pump. Each line gets a label with its live power and an animated flow: positive power flows out of the house along the line, negative power flows back. New lines start as a short stub: draw the real route with the <b>Cable Path Editor</b> and move the label with the <b>Label Position Editor</b> (Developer section below). These lines show on the house card only, not in the Sankey.</div>
+        ${rows}
+        <datalist id="cl-power-entities">${powerIds.map(id => `<option value="${this._esc(id)}">${this._esc(states[id]?.attributes?.friendly_name || '')}</option>`).join('')}</datalist>
+        <button id="cl-add" style="margin-top:8px;width:100%;padding:8px;background:rgba(0,212,184,0.12);border:1px solid rgba(0,212,184,0.3);border-radius:8px;color:#00d4b8;font-size:11px;font-weight:600;cursor:pointer;" ${lines.length >= 6 ? 'disabled title="Up to 6 lines"' : ''}>➕ Add Power Line</button>
+      </div>`;
+  }
+
+  _bindCustomLines(el) {
+    const commit = (mutate) => {
+      const cfg2 = this._storeGet();
+      cfg2.custom_lines = Array.isArray(cfg2.custom_lines) ? cfg2.custom_lines.map(l => ({ ...l })) : [];
+      mutate(cfg2.custom_lines);
+      this._storeSave(cfg2);
+      // Rebuild so the house card picks the lines up (same as a feature toggle).
+      const done = () => this._render();
+      if (this._hass) this._buildDashboard().then(done).catch(err => { console.error('Dashboard rebuild failed:', err); done(); });
+      else done();
+    };
+    el.querySelector('#cl-add')?.addEventListener('click', () => commit(lines => {
+      if (lines.length >= 6) return;
+      const pal = SigenergySettingsCard.CUSTOM_LINE_COLORS;
+      const used = new Set(lines.map(l => l.id));
+      let id; do { id = Math.random().toString(36).slice(2, 8); } while (used.has(id));
+      lines.push({ id, name: `Power line ${lines.length + 1}`, entity: '', color: pal[lines.length % pal.length] });
+    }));
+    el.querySelectorAll('.cl-remove').forEach(btn => btn.addEventListener('click', () => commit(lines => {
+      lines.splice(parseInt(btn.dataset.idx, 10), 1);
+    })));
+    el.querySelectorAll('.cl-field').forEach(inp => inp.addEventListener('change', () => commit(lines => {
+      const l = lines[parseInt(inp.dataset.idx, 10)];
+      if (l) l[inp.dataset.field] = inp.value.trim();
+    })));
   }
 
   _storeGet() { return window.SigenergyConfig.get(); }
@@ -3335,7 +3407,7 @@ class SigenergySettingsCard extends HTMLElement {
 
   // Features that should be synced to the house card's dashboard config
   static get SYNCED_FEATURES() {
-    return { ev_charger: 'ev_charger', ev_vehicle: 'ev_vehicle', ev_vehicle_auto: 'ev_vehicle_auto', heat_pump: 'heat_pump', grid_connection: 'grid', hide_cables: 'hide_cables', emhass: 'emhass', solar_forecast: 'solar_forecast', emhass_forecasts: 'emhass_forecasts', deferrable_loads: 'deferrable_loads', financial_tracking: 'financial_tracking', battery_runtime: 'battery_runtime', ems_provider: 'ems_provider', haeo_forecasts: 'haeo_forecasts', interactive_house: 'interactive_house' };
+    return { ev_charger: 'ev_charger', ev_vehicle: 'ev_vehicle', ev_vehicle_auto: 'ev_vehicle_auto', heat_pump: 'heat_pump', gateway: 'gateway', grid_connection: 'grid', hide_cables: 'hide_cables', emhass: 'emhass', solar_forecast: 'solar_forecast', emhass_forecasts: 'emhass_forecasts', deferrable_loads: 'deferrable_loads', financial_tracking: 'financial_tracking', battery_runtime: 'battery_runtime', ems_provider: 'ems_provider', haeo_forecasts: 'haeo_forecasts', interactive_house: 'interactive_house' };
   }
 
   async _syncFeatureToDashboard(settingsKey, value) {
@@ -5864,7 +5936,9 @@ class SigenergySettingsCard extends HTMLElement {
         </div>
         <div style="font-size:10px;color:#666;padding:0 0 6px 4px;">Auto EV uses the Charger State entity first (binary on, connected, plugged, preparing, charging, paused, complete, etc.) and falls back to charger power above this threshold. If you enable <b>Always Show EV Vehicle</b>, Auto EV is turned off to avoid conflicting modes.</div>
         ${this._toggleHtml('Heat Pump / HVAC', 'Show heat pump unit with power flow animation', 'heat_pump', f.heat_pump)}
+        ${this._toggleHtml('Sigenergy Gateway', 'Show the Sigenergy Gateway on the house wall next to the energy meter. Move it, the battery stack or the meter with the Asset Position Editor (Developer section below).', 'gateway', f.gateway)}
       </div>
+      ${this._renderCustomLinesSection(cfg)}
       <div class="section">
         <div class="section-title">🔋 Battery</div>
         <div style="font-size:10px;color:#666;margin-bottom:6px;">Configure battery behavior and runtime estimation. Set the Battery Capacity entity on the Entities tab, or enter a manual value below.</div>
@@ -5941,10 +6015,10 @@ class SigenergySettingsCard extends HTMLElement {
       </div>
       <div class="section">
         <div class="section-title">🛠️ Developer</div>
-        ${this._toggleHtml('Cable Path Editor', 'Drag the flow-cable routing on the house card — Solar, Home, Battery, Grid, EV, Heat Pump, plus the EV 2 cable in two-garage mode. While editing, house clicks route to the editor (no detail modals).', 'path_editor', this._pathEditorOn)}
+        ${this._toggleHtml('Cable Path Editor', 'Drag the flow-cable routing on the house card — Solar, Home, Battery, Grid, EV, Heat Pump, extra power lines, plus the EV 2 cable in two-garage mode. While editing, house clicks route to the editor (no detail modals).', 'path_editor', this._pathEditorOn)}
         ${this._toggleHtml('Clickable Zone Editor', 'Drag and resize the transparent regions used by house-card modal clicks', 'zone_editor', this._zoneEditorOn)}
-        ${this._toggleHtml('Label Position Editor', 'Drag the house-card labels and live values (Solar, Home, Battery, Grid, EV 1, EV 2, Heat Pump)', 'label_editor', this._labelEditorOn)}
-        ${this._toggleHtml('Asset Position Editor', 'Drag to reposition house-card images: the heat pump (with size/perspective controls) and — in two-garage mode — each AC charger via its 🔌 handle. Save Position to persist.', 'asset_editor', this._assetEditorOn)}
+        ${this._toggleHtml('Label Position Editor', 'Drag the house-card labels and live values (Solar, Home, Battery, Grid, EV 1, EV 2, Heat Pump, extra power lines)', 'label_editor', this._labelEditorOn)}
+        ${this._toggleHtml('Asset Position Editor', 'Drag to reposition house-card images: the battery stack (🔋), energy meter (📟), gateway (🛡️, when enabled), the heat pump (with size/perspective controls) and, in two-garage mode, each AC charger (🔌). Save Position to persist.', 'asset_editor', this._assetEditorOn)}
       </div>
     `;
 
@@ -6001,6 +6075,8 @@ class SigenergySettingsCard extends HTMLElement {
         }
       });
     });
+
+    this._bindCustomLines(el);
 
     // Bind battery packs input
     const bpInput = el.querySelector('input[data-key="battery_packs"]');
@@ -8022,6 +8098,7 @@ return __pts;`;
       houseCardOrig.features.two_ev_garage = !!(f.two_ev_garage && (f.num_ev_chargers || 1) >= 2);
       houseCardOrig.features.ev_show_labels = f.ev_show_labels !== false;
       houseCardOrig.features.heat_pump = f.heat_pump || false;
+      houseCardOrig.features.gateway = !!f.gateway;
       houseCardOrig.features.grid = f.grid_connection !== false;
       houseCardOrig.features.hide_cables = f.hide_cables || false;
       houseCardOrig.features.battery_runtime = f.battery_runtime !== false;
@@ -8031,6 +8108,11 @@ return __pts;`;
       if (cfg.heat_pump_position) houseCardOrig.heat_pump_position = cfg.heat_pump_position;
       if (cfg.ev_charger_position) houseCardOrig.ev_charger_position = cfg.ev_charger_position;
       if (cfg.ev2_charger_position) houseCardOrig.ev2_charger_position = cfg.ev2_charger_position;
+      for (const k of _GENERGY_WALL_POS_KEYS) if (cfg[k]) houseCardOrig[k] = cfg[k];
+      // User-defined power lines (their geometry is in paths.custom_<id>, carried above)
+      houseCardOrig.custom_lines = (Array.isArray(cfg.custom_lines) ? cfg.custom_lines : [])
+        .filter(l => l && l.id)
+        .map(l => ({ id: l.id, name: l.name || '', entity: l.entity || '', color: l.color || '' }));
       // Sigenergy convention: positive battery_power = charging
       houseCardOrig.battery_positive_charging = (f.battery_positive_charging !== false);
       // Battery label override (e.g. "SigenStor", "Huawei LUNA", "PowerWall")
@@ -12664,7 +12746,7 @@ window.customCards.push({
 });
 
 console.info(
-  '%c GENERGY-DASHBOARD %c v2.31.1 ',
+  '%c GENERGY-DASHBOARD %c v2.32.0 ',
   'color: orange; font-weight: bold; background: black',
   'color: white; font-weight: bold; background: dimgray'
 );

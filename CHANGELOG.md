@@ -2,6 +2,18 @@
 
 All notable changes to the Genergy Dashboard are documented here.
 
+## [2.32.0] - 2026-12-04
+
+The house card can now show the Sigenergy Gateway, the battery stack and energy meter can be moved, and you can add your own power lines. After updating, fully reload open dashboards (and the Companion app). Nothing changes until you turn something on in Settings > Features.
+
+### Added
+- **Sigenergy Gateway on the house card** ([#12](https://github.com/SpengeSec/Genergy-Dashboard/issues/12), artwork by @Timieh in [#58](https://github.com/SpengeSec/Genergy-Dashboard/pull/58)) -- Turn on **Sigenergy Gateway** in Settings > Features > Optional Equipment. The gateway hangs on the wall where the artwork puts it, and the energy meter steps left to make room (until you place it yourself).
+- **Movable battery stack, energy meter and gateway** ([#12](https://github.com/SpengeSec/Genergy-Dashboard/issues/12)) -- The Asset Position Editor (Settings > Features > Developer) now has drag handles for the battery stack (🔋), the energy meter (📟) and the gateway (🛡️). The SoC ring moves with the battery stack; reroute the cables in the Cable Path Editor. **Reset Stack / Meter / Gateway** puts them back.
+- **Extra power lines** ([#12](https://github.com/SpengeSec/Genergy-Dashboard/issues/12)) -- Settings > Features > Extra Power Lines: add up to 6 lines, each with a name, a power sensor (W or kW) and a colour, e.g. a Shelly-monitored hot water tank. Each line gets an animated flow and a label with its live power (click it for the entity's history). Positive power flows out of the house along the line, negative power flows back. A new line starts as a short stub: draw its route in the Cable Path Editor (it is listed by name) and move its label with the Label Position Editor. These lines are on the house card only, not in the Sankey.
+
+### Fixed
+- **Asset Position Editor had no Save button without a heat pump** -- The editor panel only appeared with the heat pump enabled, so EV charger positions in the two-garage scene could not be saved without one. The panel now always shows; the heat pump sliders only when the heat pump is on.
+
 ## [2.31.1] - 2026-12-03
 
 Standard EMHASS installs now work out of the box. After updating, fully reload open dashboards, click 🔍 in Settings > EMS once, then **Apply Settings to Dashboard** (the chart's plan lines are stored on Apply).
