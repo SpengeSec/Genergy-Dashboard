@@ -386,6 +386,8 @@ class SigenergyHouseCard extends LitElement {
   _customLinePower(l) { return l.entity ? this._toWatts(l.entity) : 0; }
 
   _renderCustomLabel(l, i) {
+    // A line without a sensor is a plain cable (e.g. inverter → gateway): no label.
+    if (!l.entity) return '';
     const key = this._customLineKey(l);
     const color = this._customLineColor(l, i);
     const w = this._customLinePower(l);

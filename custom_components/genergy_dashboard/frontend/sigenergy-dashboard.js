@@ -1712,6 +1712,19 @@ document.addEventListener('genergy-label-editor-save', async (e) => {
   }
 });
 
+// House card colours a user can override (Settings > Display). Defaults match the card's.
+const _GENERGY_HOUSE_COLOR_KEYS = [
+  ['solar', 'Solar', '#F0D850'], ['home', 'Home', '#3498db'],
+  ['battery_charge', 'Battery charge', '#2ecc71'], ['battery_discharge', 'Battery discharge', '#e74c3c'],
+  ['grid_import', 'Grid import', '#e74c3c'], ['grid_export', 'Grid export', '#2ecc71'],
+  ['ev', 'EV', '#ff69b4'], ['heat_pump', 'Heat pump', '#e67e22'],
+];
+function _genergyHouseColors(cfg) {
+  const src = cfg?.display?.house_colors || {};
+  const out = {};
+  for (const [k] of _GENERGY_HOUSE_COLOR_KEYS) if (/^#[0-9a-f]{6}$/i.test(src[k] || '')) out[k] = src[k];
+  return out;
+}
 const _GENERGY_WALL_POS_KEYS = ['battery_stack_position', 'ammeter_position', 'gateway_position'];
 document.addEventListener('genergy-asset-position-save', async (e) => {
   const pos = e.detail?.heat_pump_position;
@@ -2433,7 +2446,7 @@ class SigenergySettingsCard extends HTMLElement {
     const rows = lines.map((l, i) => {
       const st = l.entity ? states[l.entity] : null;
       const unit = st?.attributes?.unit_of_measurement || '';
-      const warn = !l.entity ? 'Pick a power sensor (W or kW).'
+      const warn = !l.entity ? 'No sensor: drawn as a plain cable, without flow or label.'
         : !st ? 'Entity not found.'
         : !/^(W|kW|MW)$/.test(unit) ? `This entity is in ${this._esc(unit || 'no unit')}; a power sensor in W or kW is expected.` : '';
       return `
@@ -6766,6 +6779,28 @@ class SigenergySettingsCard extends HTMLElement {
     } catch (e) { console.error(`Sync ${prop} to dashboard failed:`, e); }
   }
 
+  async _syncHouseColorsToDashboard(colors) {
+    if (!this._hass) return;
+    try {
+      const config = await this._hass.callWS({ type: 'lovelace/config', url_path: 'dashboard-sigenergy' });
+      const patchHouse = (obj) => {
+        if (!obj || typeof obj !== 'object') return false;
+        if (obj.type === 'custom:sigenergy-house-card') {
+          if (Object.keys(colors).length) obj.colors = colors; else delete obj.colors;
+          return true;
+        }
+        for (const v of Object.values(obj)) {
+          if (Array.isArray(v)) { for (const item of v) { if (patchHouse(item)) return true; } }
+          else if (typeof v === 'object' && v !== null) { if (patchHouse(v)) return true; }
+        }
+        return false;
+      };
+      if (patchHouse(config)) {
+        await this._hass.callWS({ type: 'lovelace/config/save', url_path: 'dashboard-sigenergy', config });
+      }
+    } catch (e) { console.error('Sync house colors to dashboard failed:', e); }
+  }
+
   async _syncSwapBatteryColorsToDashboard(value) {
     if (!this._hass) return;
     try {
@@ -8145,6 +8180,8 @@ return __pts;`;
         if (v) houseCardOrig[k] = v; else delete houseCardOrig[k];
       });
       houseCardOrig.swap_battery_colors = !!cfg.display?.swap_battery_colors;
+      const _hcCols = _genergyHouseColors(cfg);
+      if (Object.keys(_hcCols).length) houseCardOrig.colors = _hcCols;
       houseCardOrig.battery_deadband_w = parseFloat(cfg.display?.battery_deadband_w) || 0;
       houseCardOrig.hp_image_style = cfg.display?.hp_image_style || 'outdoor';
       houseCardOrig.ev_range_unit = cfg.display?.ev_range_unit || '';
@@ -8918,6 +8955,17 @@ return __pts;`;
           </select>
           <span class="row-state">Swap if your battery charging/discharging colors appear reversed</span>
         </div>
+        <div class="row" style="flex-wrap:wrap;align-items:flex-start;">
+          <span class="row-label">House Card Colors</span>
+          <div style="display:flex;flex-wrap:wrap;gap:8px 12px;flex:1;min-width:220px;">
+            ${_GENERGY_HOUSE_COLOR_KEYS.map(([k, label, def]) => `
+              <label style="display:flex;align-items:center;gap:4px;font-size:11px;color:#8892a4;">
+                <input class="hc-color" type="color" data-ckey="${k}" value="${(d.house_colors && /^#[0-9a-f]{6}$/i.test(d.house_colors[k] || '')) ? d.house_colors[k] : def}" style="width:28px;height:22px;padding:0;border:none;background:none;cursor:pointer;" />${label}
+              </label>`).join('')}
+            <button class="hc-color-reset" style="padding:3px 8px;font-size:10px;background:transparent;border:1px solid var(--divider-color,#2d3451);border-radius:6px;color:#8892a4;cursor:pointer;">Reset</button>
+          </div>
+          <span class="row-state">Flow and label colors on the house card. The battery swap above still applies.</span>
+        </div>
         <div class="row">
           <span class="row-label">Battery Dead-band (W)</span>
           <input class="row-input" type="number" min="0" max="500" value="${d.battery_deadband_w||0}" data-key="battery_deadband_w" />
@@ -9082,6 +9130,23 @@ return __pts;`;
           this._render();
         });
       }
+    });
+
+    // House card colour pickers
+    const _saveHouseColors = (mutate) => {
+      const cfg2 = this._storeGet();
+      const hc = { ...(cfg2.display.house_colors || {}) };
+      mutate(hc);
+      cfg2.display.house_colors = hc;
+      this._storeSave(cfg2);
+      this._syncHouseColorsToDashboard(_genergyHouseColors(cfg2));
+    };
+    el.querySelectorAll('.hc-color').forEach(inp => inp.addEventListener('change', () => {
+      _saveHouseColors(hc => { hc[inp.dataset.ckey] = inp.value; });
+    }));
+    el.querySelector('.hc-color-reset')?.addEventListener('click', () => {
+      _saveHouseColors(hc => { for (const k of Object.keys(hc)) delete hc[k]; });
+      this._render();
     });
 
     // Input/select changes
