@@ -1,5 +1,5 @@
 /**
- * Genergy Dashboard v2.32.0 — Bundled Distribution
+ * Genergy Dashboard v2.32.1 — Bundled Distribution
  * 
  * Self-contained Lit Element cards for Home Assistant.
  * No build step required — loads directly as an ES module.
@@ -3822,7 +3822,7 @@ class SigenergySettingsCard extends HTMLElement {
         <div style="display:flex;align-items:center;justify-content:space-between;">
           <div>
             <div style="font-size:12px;font-weight:600;color:${cfg.features?.show_losses_in_sankey ? '#aaa' : '#8892a4'};">📉 Show Losses in Sankey Graph</div>
-            <div style="font-size:10px;color:#8892a4;margin-top:1px;">Display conversion/distribution losses as a destination node in the energy flow chart</div>
+            <div style="font-size:10px;color:#8892a4;margin-top:1px;">Show energy the sources delivered that no destination accounts for (inverter and battery losses, sensor mismatch) as a Losses node</div>
           </div>
           <div class="switch ${cfg.features?.show_losses_in_sankey ? 'on' : 'off'}" data-key="show_losses_in_sankey_toggle" style="flex-shrink:0;margin-left:12px;"></div>
         </div>
@@ -8555,9 +8555,10 @@ return __pts;`;
         id: 'hp', name: 'HP', color: _sTheme.hp, entity_id: hpSankeyEntity, type: 'dest',
         children: [], parents: [e.solar_energy_today, e.battery_discharge_today, _gridImportId].filter(Boolean)
       });
+      const _lossParents = [e.solar_energy_today, _tpSeparate ? e.third_party_pv_energy_today : null, e.battery_discharge_today, _gridImportId].filter(Boolean);
       if (f.show_losses_in_sankey) _sankeyNodes.push({
         id: 'losses', name: 'Losses', color: _sTheme.losses, entity_id: '_sankey_losses', type: 'dest',
-        children: [], parents: []
+        children: [], parents: _lossParents
       });
 
       // Custom energy flow card — replaces ha-sankey-chart
@@ -8629,6 +8630,10 @@ return __pts;`;
       if (f.show_hp_in_sankey && hpSankeyEntity) _panelNodes.push({
         id: 'hp', name: 'Heat Pump', color: _sTheme.hp, entity_id: hpSankeyEntity, type: 'dest',
         children: [], parents: [e.solar_energy_today, e.battery_discharge_today, _gridImportId].filter(Boolean)
+      });
+      if (f.show_losses_in_sankey) _panelNodes.push({
+        id: 'losses', name: 'Losses (unaccounted)', color: _sTheme.losses, entity_id: '_sankey_losses', type: 'dest',
+        children: [], parents: _lossParents
       });
 
       // The house load usually already contains the EV chargers and heat pump (it is the
@@ -9490,7 +9495,13 @@ function _genergyIntervalMatrix(hass, nodes, sources, dests, dateStr, getKwh, on
       residual[d] -= take;
     }
   }
-  if (r.losses) [...pv, r.batteryDischarge, r.gridImport].forEach(x => addM(x, r.losses, residual[x] || 0));
+  if (r.losses) {
+    // Residuals also hold counter-step noise; the Losses node is the sources-minus-dests gap
+    const lossKwh = getKwh(r.losses), lossSrc = [...pv, r.batteryDischarge, r.gridImport].filter(Boolean);
+    const have = lossSrc.reduce((a, x) => a + (residual[x] || 0), 0);
+    const k = have > lossKwh && have > 0 ? lossKwh / have : 1;
+    lossSrc.forEach(x => addM(x, r.losses, (residual[x] || 0) * k));
+  }
   const dstIds = new Set(dests.map(n => n.entity_id));
   const out = {};
   for (const src of sources) {
@@ -9509,10 +9520,28 @@ function _genergyIntervalMatrix(hass, nodes, sources, dests, dateStr, getKwh, on
 // Used by both SigenergyEnergyFlowCard and SigenergySankeyPanel
 // ═══════════════════════════════════════════════════════════
 
+// Losses node (Settings → Show Losses in Sankey). No sensor measures losses: the node is the
+// energy the sources delivered that no destination accounts for, i.e. sum(sources) − sum(dests)
+// of the nodes on the chart (inverter / battery round-trip losses plus sensor mismatch). Only
+// a positive gap is shown; the card's min_flow (0.1 kWh) hides it when the totals conserve.
+const GENERGY_LOSSES_ID = '_sankey_losses';
+function _genergyLossesKwh(nodes, getKwh) {
+  let src = 0, dst = 0;
+  for (const n of nodes || []) {
+    if (!n.entity_id || n.entity_id.startsWith('_')) continue;
+    const v = getKwh(n.entity_id, n.add_entities, n.subtract_entities);
+    if (n.type === 'source') src += v; else if (n.type === 'dest') dst += v;
+  }
+  return Math.max(0, src - dst);
+}
+
 function _computeFlowMatrix(sources, dests, getKwh, conservationEntities) {
   const ce = conservationEntities;
   const remaining = {};
   dests.forEach(d => { remaining[d.entity_id] = getKwh(d.entity_id, d.add_entities, d.subtract_entities); });
+  // Losses take only what a source has left after the real destinations, never a proportional share
+  const hasLosses = dests.some(d => d.entity_id === GENERGY_LOSSES_ID);
+  const leftover = {};
 
   const flowMatrix = {};
   const srcSeedUsed = {};
@@ -9548,6 +9577,7 @@ function _computeFlowMatrix(sources, dests, getKwh, conservationEntities) {
     if (!flowMatrix[src.entity_id]) flowMatrix[src.entity_id] = {};
     const childSet = new Set((src.children || []).filter(eid => remaining[eid] !== undefined));
     dests.forEach(d => { if ((d.parents || []).includes(src.entity_id)) childSet.add(d.entity_id); });
+    childSet.delete(GENERGY_LOSSES_ID);
     const children = [...childSet];
     const totalDstRem = children.reduce((s, eid) => s + (remaining[eid] || 0), 0);
     children.forEach(eid => {
@@ -9559,7 +9589,15 @@ function _computeFlowMatrix(sources, dests, getKwh, conservationEntities) {
         srcRem -= flow;
       }
     });
+    leftover[src.entity_id] = Math.max(0, srcRem);
   });
+
+  if (hasLosses) {
+    const want = remaining[GENERGY_LOSSES_ID] || 0;
+    const have = Object.values(leftover).reduce((a, b) => a + b, 0);
+    const scale = have > want && have > 0 ? want / have : 1;
+    for (const [eid, v] of Object.entries(leftover)) if (v * scale > 0.005) flowMatrix[eid][GENERGY_LOSSES_ID] = v * scale;
+  }
 
   return flowMatrix;
 }
@@ -9668,6 +9706,7 @@ class SigenergyEnergyFlowCard extends HTMLElement {
 
   _getKwh(entityId, addEntities, subtractEntities) {
     if (!entityId) return 0;
+    if (entityId === GENERGY_LOSSES_ID) return _genergyLossesKwh(this._config.nodes, (e, a, s) => this._getKwh(e, a, s));
     const states = this._overriddenStates || (this._hass && this._hass.states) || {};
     const s = states[entityId];
     if (!s) return 0;
@@ -10722,6 +10761,7 @@ class SigenergySankeyPanel extends HTMLElement {
 
   _getKwh(entityId, addEntities, subtractEntities) {
     if (!entityId || !this._hass) return 0;
+    if (entityId === GENERGY_LOSSES_ID) return _genergyLossesKwh(this._config.nodes, (e, a, s) => this._getKwh(e, a, s));
     // When viewing a historical date, read from the overridden states
     // so stats panel and detail panel show historical values, not live.
     const states = (this._dateNavActive && this._historicalStates) ? this._historicalStates : this._hass.states;
@@ -12811,7 +12851,7 @@ window.customCards.push({
 });
 
 console.info(
-  '%c GENERGY-DASHBOARD %c v2.32.0 ',
+  '%c GENERGY-DASHBOARD %c v2.32.1 ',
   'color: orange; font-weight: bold; background: black',
   'color: white; font-weight: bold; background: dimgray'
 );

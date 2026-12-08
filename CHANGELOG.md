@@ -2,6 +2,13 @@
 
 All notable changes to the Genergy Dashboard are documented here.
 
+## [2.32.1] - 2026-12-08
+
+The Losses node in the Sankey works again. After updating, fully reload open dashboards (and the Companion app). Click **Apply Settings to Dashboard** once so a tap on the Losses node shows where it came from; the node itself appears after the reload.
+
+### Fixed
+- **"Show Losses in Sankey Graph" showed nothing** -- Since the native Sankey card replaced ha-sankey-chart (v2.19.0), the Losses node had no value and was always hidden, so the setting only changed its own border colour. There is no losses sensor: Losses is the energy the sources delivered that no destination accounts for, i.e. Solar + Battery discharge + Grid import minus Home + Battery charge + Grid export (+ EV / heat pump when shown). That covers inverter and battery round-trip losses as well as sensors that don't add up exactly. The node shows when that gap is at least 0.1 kWh. Each source feeds it only with what is left after Home, battery and export have been supplied, never more than the gap itself. Tapping the node lists the sources it came from. The setting stays on by default, so with this update the node appears on dashboards where sources add up to more than destinations; turn off **Show Losses in Sankey Graph** in Settings > Entities to hide it.
+
 ## [2.32.0] - 2026-12-04
 
 The house card can now show the Sigenergy Gateway, the battery stack and energy meter can be moved, you can add your own power lines and pick the house card colours. After updating, fully reload open dashboards (and the Companion app). Nothing changes until you turn something on in Settings > Features.
