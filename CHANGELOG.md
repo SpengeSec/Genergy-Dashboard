@@ -2,6 +2,14 @@
 
 All notable changes to the Genergy Dashboard are documented here.
 
+## [2.32.2] - 2026-12-08
+
+The chart's future price lines now work with Nordpool and with standard EMHASS sensor names. After updating, fully reload open dashboards (and the Companion app), then click **Apply Settings to Dashboard** once: the chart's price lines are stored on Apply, so hand edits to the chart YAML are replaced as well.
+
+### Fixed
+- **Import Price (plan) empty with Nordpool** ([#59](https://github.com/SpengeSec/Genergy-Dashboard/issues/59)) -- The dashed future price line only read EMHASS forecasts and Amber-style `forecasts` lists, so a Nordpool price sensor drew nothing. It now also reads the Nordpool (HACS) `raw_today` and `raw_tomorrow` prices, from the current 15-minute slot to the last published one (tomorrow's prices appear once Nordpool publishes them, around 13:00 CET). With Buy Price empty, the Nordpool entity from Settings > Entities is used as the import price. Nordpool publishes one price list, so it is only used for the export line if you put the Nordpool sensor in Sell Price; with a different feed-in price (e.g. after net metering ends), set Sell Price to that sensor. Home Assistant's built-in Nord Pool and Tibber integrations don't put prices on the sensor, so they can't feed this line.
+- **Future price line flat at 0 with standard EMHASS names** -- EMHASS names the value in its price forecast after the sensor (`unit_load_cost`, `unit_prod_price`), but the line looked for `mpc_general_price` / `mpc_feed_in_price` or `price` and drew 0 for every point otherwise. It now reads the key named after the sensor, as the power plan lines do since v2.31.1. Values that aren't numbers are skipped instead of being drawn as 0.
+
 ## [2.32.1] - 2026-12-08
 
 The Losses node in the Sankey works again. After updating, fully reload open dashboards (and the Companion app). Click **Apply Settings to Dashboard** once so a tap on the Losses node shows where it came from; the node itself appears after the reload.

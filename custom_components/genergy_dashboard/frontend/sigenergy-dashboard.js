@@ -1,5 +1,5 @@
 /**
- * Genergy Dashboard v2.32.1 — Bundled Distribution
+ * Genergy Dashboard v2.32.2 — Bundled Distribution
  * 
  * Self-contained Lit Element cards for Home Assistant.
  * No build step required — loads directly as an ES module.
@@ -7085,6 +7085,52 @@ class SigenergySettingsCard extends HTMLElement {
   // Dashboard Builder — generates conditional card config
   // ═══════════════════════════════════════════════════════════
 
+  // Future price line (apexcharts data_generator) read from the price entity's own attributes:
+  //  1. EMHASS: unit_load_cost_forecasts / unit_prod_price_forecasts. The value key is named after
+  //     the sensor (sensor.unit_load_cost → unit_load_cost, sensor.mpc_general_price → mpc_general_price).
+  //  2. Nordpool (HACS): raw_today + raw_tomorrow [{start, end, value}], from the current slot on, so the
+  //     dashed line doesn't repeat the past drawn by the actual price line; the last slot is closed at its end.
+  //  3. Amber-style forecasts / forecast lists.
+  // Values that aren't numbers are skipped, never drawn as 0.
+  static _priceForecastDG(emhassAttr) {
+    return `var a = entity.attributes || {};
+var num = function (v) { var x = parseFloat(v); return isNaN(x) ? null : x; };
+var out = [];
+var d = a['${emhassAttr}'];
+if (Array.isArray(d) && d.length) {
+  var oid = String(entity.entity_id || '').split('.')[1];
+  d.forEach(function (p) {
+    var k = (oid && p[oid] !== undefined) ? oid : Object.keys(p).filter(function (x) { return x !== 'date'; })[0];
+    var t = new Date(p.date).getTime(), v = num(p[k]);
+    if (!isNaN(t) && v !== null) out.push([t, v]);
+  });
+  return out;
+}
+var raw = [].concat(a.raw_today || [], a.raw_tomorrow || []);
+if (raw.length) {
+  var now = Date.now(), last = null;
+  raw.forEach(function (p) {
+    var st = new Date(p.start).getTime(), en = new Date(p.end).getTime(), v = num(p.value);
+    if (isNaN(st) || v === null) return;
+    if (isNaN(en)) en = st + 900000;
+    if (en <= now) return;
+    out.push([Math.max(st, now), v]);
+    last = [en, v];
+  });
+  if (last) out.push(last);
+  return out;
+}
+var fc = a.forecasts || a.forecast;
+if (Array.isArray(fc) && fc.length) {
+  fc.forEach(function (p) {
+    var t = new Date(p.start_time || p.time || p.date).getTime();
+    var v = num(p.per_kwh !== undefined ? p.per_kwh : p.price !== undefined ? p.price : p.value);
+    if (!isNaN(t) && v !== null) out.push([t, v]);
+  });
+}
+return out;`;
+  }
+
   _buildApexSeries(e, features, cfg) {
     // A cost total in a live-price slot would be drawn on the price axis: fall back to Buy / Sell Price
     if (this._hass) {
@@ -7319,15 +7365,12 @@ class SigenergySettingsCard extends HTMLElement {
     // Price overlays — independent of EMS provider (works with EMHASS, HAEO, or standalone)
     if (chartMode === 'detailed' && showPrice) {
       const priceUnit = ' ' + (cfg.pricing?.currency || '€') + '/kWh';
-      if (e.buy_price) {
-        // Universal data_generator: tries EMHASS attributes, then Amber/generic forecast, then returns empty for state-tracked fallback
-        const buyDG = `var d = entity.attributes.unit_load_cost_forecasts;
-if (d && d.length) return d.map(function(p){ return [new Date(p.date).getTime(), parseFloat(p.mpc_general_price || p.price || 0)]; });
-var fc = entity.attributes.forecasts || entity.attributes.forecast;
-if (fc && Array.isArray(fc) && fc.length) return fc.map(function(p){ return [new Date(p.start_time || p.time || p.date).getTime(), parseFloat(p.per_kwh || p.price || p.value || 0)]; });
-return [];`;
+      // No Buy Price set: the Nordpool entity (Settings → Entities) is the import price
+      const buyEnt = e.buy_price || e.nordpool;
+      if (buyEnt) {
+        const buyDG = SigenergySettingsCard._priceForecastDG('unit_load_cost_forecasts');
         series.push({
-          entity: e.buy_price, name: 'Import Price (plan)', color: '#FFD54F',
+          entity: buyEnt, name: 'Import Price (plan)', color: '#FFD54F',
           type: 'line', extend_to: false, unit: priceUnit,
           float_precision: 2, stroke_width: 1, opacity: 0.7,
           show: { in_header: false, legend_value: false, in_legend: false },
@@ -7335,9 +7378,9 @@ return [];`;
           yaxis_id: 'price', curve: 'stepline', stroke_dash: 5
         });
         // State-tracked line (actual price history) — only if no separate current_import_price
-        if (!e.current_import_price || e.current_import_price === e.buy_price) {
+        if (!e.current_import_price || e.current_import_price === buyEnt) {
           series.push({
-            entity: e.buy_price, name: 'Import Price', color: '#FFB300',
+            entity: buyEnt, name: 'Import Price', color: '#FFB300',
             type: 'area', opacity: 0.08, stroke_width: 2, extend_to: false,
             unit: priceUnit, float_precision: 2,
             show: { in_header: false, legend_value: true },
@@ -7346,11 +7389,7 @@ return [];`;
         }
       }
       if (e.sell_price) {
-        const sellDG = `var d = entity.attributes.unit_prod_price_forecasts;
-if (d && d.length) return d.map(function(p){ return [new Date(p.date).getTime(), parseFloat(p.mpc_feed_in_price || p.price || 0)]; });
-var fc = entity.attributes.forecasts || entity.attributes.forecast;
-if (fc && Array.isArray(fc) && fc.length) return fc.map(function(p){ return [new Date(p.start_time || p.time || p.date).getTime(), parseFloat(p.per_kwh || p.price || p.value || 0)]; });
-return [];`;
+        const sellDG = SigenergySettingsCard._priceForecastDG('unit_prod_price_forecasts');
         series.push({
           entity: e.sell_price, name: 'Export Price (plan)', color: '#A5D6A7',
           type: 'line', extend_to: false, unit: priceUnit,
@@ -7371,7 +7410,7 @@ return [];`;
         }
       }
       // Actual prices (separate entities — used when buy/sell are EMHASS-specific and these are the actual Amber/Nordpool sensors)
-      if (e.current_import_price && e.current_import_price !== e.buy_price) {
+      if (e.current_import_price && e.current_import_price !== buyEnt) {
         series.push({
           entity: e.current_import_price, name: 'Import Price', color: '#FFB300',
           type: 'area', opacity: 0.08, stroke_width: 2, extend_to: false,
@@ -7578,7 +7617,7 @@ return __pts;`;
         apex_config: { title: { text: 'SOC (%)' }, opposite: true }
       });
     }
-    if (showPrice && !yaxis.find(y => y.id === 'price') && (ent.buy_price || ent.sell_price || ent.current_import_price || ent.current_export_price)) {
+    if (showPrice && !yaxis.find(y => y.id === 'price') && (ent.buy_price || ent.sell_price || ent.current_import_price || ent.current_export_price || ent.nordpool)) {
       yaxis.push({
         id: 'price', min: 'auto', max: 'auto', decimals: 2,
         opposite: true,
@@ -12851,7 +12890,7 @@ window.customCards.push({
 });
 
 console.info(
-  '%c GENERGY-DASHBOARD %c v2.32.1 ',
+  '%c GENERGY-DASHBOARD %c v2.32.2 ',
   'color: orange; font-weight: bold; background: black',
   'color: white; font-weight: bold; background: dimgray'
 );
