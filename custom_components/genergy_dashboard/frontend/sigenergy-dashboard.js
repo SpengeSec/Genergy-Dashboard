@@ -1,5 +1,5 @@
 /**
- * Genergy Dashboard v2.32.2 — Bundled Distribution
+ * Genergy Dashboard v2.32.3 — Bundled Distribution
  * 
  * Self-contained Lit Element cards for Home Assistant.
  * No build step required — loads directly as an ES module.
@@ -8017,10 +8017,13 @@ return __pts;`;
       const _topRowCount = (_showHouse ? 1 : 0) + (_showSankey ? 1 : 0) + (_showBatStack ? 1 : 0);
 
       if (mainLayout.layout) {
-        mainLayout.layout['grid-template-columns'] = '1fr';
+        mainLayout.layout['grid-template-columns'] = 'minmax(0, 1fr)';
         mainLayout.layout['grid-gap'] = '16px';
         mainLayout.layout['align-items'] = 'start';
         if (mainLayout.layout.mediaquery) {
+          // Two-column tablet queries from older templates: one column up to 1024px
+          delete mainLayout.layout.mediaquery['(min-width: 769px)'];
+          delete mainLayout.layout.mediaquery['(min-width: 801px) and (max-width: 1200px)'];
           if (_topRowCount >= 2) {
             mainLayout.layout.mediaquery['(min-width: 1025px)'] = {
               'grid-template-columns': 'minmax(420px, 1.15fr) minmax(360px, 0.85fr)',
@@ -8411,10 +8414,11 @@ return __pts;`;
       if (forecastModalCard) houseStack.push(forecastModalCard);
 
       if (solcastCard) houseStack.push(solcastCard);
-      let _topCol = 0;
+      // Top-row cards get no grid-column: auto-placement puts them side by side when there are
+      // columns and stacks them when there is one. A fixed column 2 would create a second
+      // column on phones.
       if (_showHouse) {
-        _topCol++;
-        newCards.push({ type: 'vertical-stack', cards: houseStack, view_layout: { 'grid-column': String(_topCol) } });
+        newCards.push({ type: 'vertical-stack', cards: houseStack });
       }
 
       // Card 1: Sankey (rebuild from store entities)
@@ -8697,8 +8701,7 @@ return __pts;`;
       };
 
       if (_showSankey) {
-        _topCol++;
-        newCards.push({ type: 'vertical-stack', cards: [sankeyHeader, sankeyChart, sankeyInfoPanel], view_layout: { 'grid-column': String(_topCol) } });
+        newCards.push({ type: 'vertical-stack', cards: [sankeyHeader, sankeyChart, sankeyInfoPanel] });
       }
 
       // Optional battery-stack column (Settings → Display toggle). Pushed as a DIRECT
@@ -8708,7 +8711,6 @@ return __pts;`;
       // by the config-aware injected RESPONSIVE_CSS (battery variant). A transparent
       // spacer aligns its top with the sankey chart on desktop and collapses <1500px.
       if (_showBatStack) {
-        _topCol++;
         const _batterySpacer = {
           type: 'markdown',
           content: '&nbsp;',
@@ -8716,8 +8718,7 @@ return __pts;`;
         };
         newCards.push({
           type: 'vertical-stack',
-          cards: [ _batterySpacer, { type: 'custom:sigenergy-device-card', battery_packs: (f.battery_packs || 2) } ],
-          view_layout: { 'grid-column': String(_topCol) }
+          cards: [ _batterySpacer, { type: 'custom:sigenergy-device-card', battery_packs: (f.battery_packs || 2) } ]
         });
       }
 
@@ -8804,7 +8805,7 @@ return __pts;`;
       } else if (_showSmartLoads) {
         newCards.push({ type: 'custom:sigenergy-smart-load-card', view_layout: { 'grid-column': '1 / -1' } });
       } else if (_showInsights) {
-        newCards.push({ type: 'custom:sigenergy-insights-card', view_layout: { 'grid-column': '1 / 3' } });
+        newCards.push({ type: 'custom:sigenergy-insights-card', view_layout: { 'grid-column': '1 / -1' } });
       }
 
       // Preserve persistent config on the layout card — use current store state
@@ -12890,7 +12891,7 @@ window.customCards.push({
 });
 
 console.info(
-  '%c GENERGY-DASHBOARD %c v2.32.2 ',
+  '%c GENERGY-DASHBOARD %c v2.32.3 ',
   'color: orange; font-weight: bold; background: black',
   'color: white; font-weight: bold; background: dimgray'
 );
@@ -12898,7 +12899,7 @@ console.info(
 // ═══════════════════════════════════════════════════════════
 // Responsive Grid Fix: inject CSS into grid-layout shadow DOM
 // Mobile-first: default 1fr, JS adds desktop/tablet spans
-// No setTimeout — injects immediately via MutationObserver
+// No setTimeout — injects when the grid first renders (grid-layout firstUpdated hook)
 // ═══════════════════════════════════════════════════════════
 (function() {
   function buildResponsiveCSS() {
@@ -12958,6 +12959,38 @@ console.info(
     return rules.join('\n');
   }
 
+  // Only the Genergy overview grid: outermost grid-layout whose layout-card carries our
+  // stored config (or sits on our overview before the first save). Grids nested inside it
+  // (stat cards) and layout-card grids on the user's own dashboards are left alone.
+  function isGenergyMainGrid(gl) {
+    var node = gl, rootNode, host;
+    while ((rootNode = node.getRootNode()) !== document) {
+      host = rootNode.host;
+      if (!host || host.localName === 'grid-layout') return false;
+      node = host;
+    }
+    var card = gl.getRootNode().host;
+    if (!card || card.localName !== 'layout-card') return false;
+    return !!(card._config && card._config._sigenergy_config)
+      || /^\/dashboard-sigenergy(\/(overview|0)?)?\/?$/.test(window.location.pathname);
+  }
+
+  function applyResponsiveCSS(gl) {
+    if (!gl.shadowRoot) return;
+    var style = gl.shadowRoot.querySelector('#sigenergy-responsive-fix');
+    if (!isGenergyMainGrid(gl)) {
+      if (style) style.remove();
+      return;
+    }
+    if (!style) {
+      style = document.createElement('style');
+      style.id = 'sigenergy-responsive-fix';
+      gl.shadowRoot.appendChild(style);
+    }
+    var css = buildResponsiveCSS();
+    if (style.textContent !== css) style.textContent = css;
+  }
+
   function injectResponsiveCSS() {
     function findDeep(root, tag) {
       var found = [];
@@ -12969,39 +13002,7 @@ console.info(
       }
       return found;
     }
-
-    var gridLayouts = findDeep(document, 'grid-layout');
-    gridLayouts.forEach(function(gl) {
-      if (!gl.shadowRoot) return;
-      // Only inject into the outermost grid-layout (the main dashboard layout).
-      // Skip nested grid-layouts (e.g. stat-card grids) to avoid corrupting their layout.
-      // grid-layout lives as the root of a LAYOUT-CARD shadow DOM, so parentElement is null.
-      // Walk up the shadow host chain to check for ancestor grid-layout elements.
-      var node = gl;
-      while (true) {
-        var rootNode = node.getRootNode();
-        if (rootNode === document) break;
-        var host = rootNode.host;
-        if (!host) break;
-        if (host.tagName && host.tagName.toLowerCase() === 'grid-layout') {
-          // Nested grid — remove stale responsive CSS if previously injected, then skip
-          var stale = gl.shadowRoot.querySelector('#sigenergy-responsive-fix');
-          if (stale) stale.remove();
-          return;
-        }
-        node = host;
-      }
-      var css = buildResponsiveCSS();
-      var existing = gl.shadowRoot.querySelector('#sigenergy-responsive-fix');
-      if (existing) {
-        existing.textContent = css;
-      } else {
-        var style = document.createElement('style');
-        style.id = 'sigenergy-responsive-fix';
-        style.textContent = css;
-        gl.shadowRoot.appendChild(style);
-      }
-    });
+    findDeep(document, 'grid-layout').forEach(applyResponsiveCSS);
   }
 
   // Expose so the Display-tab toggle can re-fire injection live (on->off->on without
@@ -13011,7 +13012,24 @@ console.info(
   // Inject immediately on script load
   injectResponsiveCSS();
 
-  // MutationObserver: re-inject on every DOM change (SPA navigation)
+  // Inject whenever a grid first renders. HA switches dashboards inside shadow roots, which
+  // the body observer below cannot see: opening Genergy from another dashboard (always the
+  // case in the Companion app) left the grid without this CSS, so the Sankey stayed squeezed
+  // in a second column on phones. Hook firstUpdated, not connectedCallback: the browser
+  // captures connectedCallback when the element is defined, so patching it has no effect.
+  customElements.whenDefined('grid-layout').then(function() {
+    var proto = customElements.get('grid-layout').prototype;
+    if (proto.__genergyResponsiveHook) return;
+    proto.__genergyResponsiveHook = true;
+    var firstUpdated = proto.firstUpdated;
+    proto.firstUpdated = function() {
+      try { applyResponsiveCSS(this); } catch (e) { /* never break the user's layout-card */ }
+      return firstUpdated ? firstUpdated.apply(this, arguments) : undefined;
+    };
+    injectResponsiveCSS();   // grids that rendered before this hook was in place
+  });
+
+  // Fallback for light-DOM changes
   var observer = new MutationObserver(function() {
     injectResponsiveCSS();
   });

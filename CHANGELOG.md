@@ -2,6 +2,14 @@
 
 All notable changes to the Genergy Dashboard are documented here.
 
+## [2.32.3] - 2026-12-13
+
+After updating, fully reload open dashboards (and the Companion app). No need to click Apply Settings to Dashboard: the fix works with the saved dashboard.
+
+### Fixed
+- **Sankey squeezed into a narrow strip on phones and small windows** -- When you opened Genergy from another dashboard (in the Companion app, nearly always), the responsive layout was not applied: the Sankey stayed in a tiny second column, everything else was too narrow, and resizing the window didn't help. The layout is now applied every time the dashboard opens: one column up to 1024 px, side by side above that. The saved dashboard also stacks correctly on its own after the next Apply.
+- **Layout Card grids on your own dashboards are left alone** -- The responsive layout could also be applied to Layout Card grids outside Genergy.
+
 ## [2.32.2] - 2026-12-08
 
 The chart's future price lines now work with Nordpool and with standard EMHASS sensor names. After updating, fully reload open dashboards (and the Companion app), then click **Apply Settings to Dashboard** once: the chart's price lines are stored on Apply, so hand edits to the chart YAML are replaced as well.
