@@ -2,6 +2,27 @@
 
 All notable changes to the Genergy Dashboard are documented here.
 
+## [2.33.0] - 2026-12-23
+
+**New forecast chart layout: Lanes.** Price, power, appliances and battery level above each other on one time axis, with time window buttons and live values. Turn it on under Settings > Display > Charts > **Chart Layout**, then click **Apply Settings to Dashboard**. Classic stays the default. Lanes is new and has been tested on one real home and on simulated setups, so feedback is welcome: please open an issue with your energy system (EMHASS, HAEO, Solcast, none) and a screenshot.
+
+After updating, fully reload open dashboards (and the Companion app) on every device before you change the layout.
+
+The chart can now show a price forecast for the hours whose prices are not published yet, from the [Energy Price Forecast EU](https://github.com/BackupBaTTerY/energypriceforecast-home-assistant) integration (HACS, 37 European price zones, free, no API key). After updating, fully reload open dashboards (and the Companion app), then click **Apply Settings to Dashboard** once.
+
+### Added
+- **Lanes layout for the forecast chart** -- Settings > Display > Charts > **Chart Layout**. Price, power, appliances and battery level are drawn above each other on one time axis instead of on top of each other. Power is stacked per 15 minutes: solar, battery and grid above zero, home, loads, charging and export below. Measured values are solid, planned ones dimmed. The price goes from green (cheap) to red (expensive). Appliances have their own rows with start time, length and energy per run. Works in detailed mode for EMHASS, HAEO, Solcast, price-only and measured-only setups, in dark and light theme: parts without sensors are left out. EV chargers and the heat pump from the settings get a row too, and count on top of the home meter when you set them as not included. Follows the Genergy settings for currency, decimals, names, battery deadband and Color Coding, converts prices per MWh or in cents, and uses the 12 or 24 hour clock of your Home Assistant profile. Classic stays the default and is unchanged.
+- **The Lanes chart is drawn by Genergy itself**, without ApexCharts. It loads Home Assistant's 5-minute statistics instead of the raw history, which is a fraction of the data, and switches windows at once. Averages are weighted by time.
+- **Time window buttons in the Lanes chart** -- 12 h, Today, Tomorrow and 48 h, with the energy totals and grid cost of the chosen window. Each device remembers its own choice. When the plan ends inside the window (EMHASS can plan a shorter period), the chart says from when there is no plan yet and the totals say until when they count.
+- **Value tiles above the Lanes chart** -- show the present, or the quarter of an hour you point at, tap or reach with the arrow keys. Point at a tile to highlight it in the chart, click to keep it highlighted.
+- **Deferrable loads 2, 3 and 4** -- Settings > Entities > Deferrable Loads now has an entity, a label and a measured power sensor for five EMHASS loads instead of two. They are not auto-detected, because a load may already be part of another plan sensor you configured.
+- **Price Forecast (EPF)** entity in Settings > Entities > Price Entities -- Pick the integration's **Current retail price** sensor (the all-in price from its estimate or your own formula) or its **Price forecast series** sensor (the bare market price). The price auto-detect fills it in and prefers the retail price; the CO2 series is skipped.
+- **Import Price (forecast)** line in the chart -- A dashed orange line from the integration's `raw_forecast` list: it starts where the published prices end (midnight before about 13:00 CET, the day after once tomorrow's prices are out) and runs up to 48 hours ahead on the free plan. With no other import price set, the line also draws the published prices from the current slot on.
+
+### Fixed
+- **Expand Chart cut off the time axis and legend** -- the enlarged chart now fits the space under its header.
+- **Settings lost when another device saves** -- an open tab or app with older settings wrote its whole copy back on any change, undoing what was set elsewhere in the meantime. A save now only changes what was changed on that device.
+
 ## [2.32.3] - 2026-12-13
 
 After updating, fully reload open dashboards (and the Companion app). No need to click Apply Settings to Dashboard: the fix works with the saved dashboard.

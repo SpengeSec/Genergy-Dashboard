@@ -1,5 +1,5 @@
 /**
- * Genergy Dashboard v2.32.3 — Bundled Distribution
+ * Genergy Dashboard v2.33.0 — Bundled Distribution
  * 
  * Self-contained Lit Element cards for Home Assistant.
  * No build step required — loads directly as an ES module.
@@ -74,6 +74,7 @@ const DEFAULT_ENTITIES = {
   emhass_net_cost_today: '',
   emhass_battery_action: '',
   nordpool: '',
+  price_forecast: '',
   battery_pack1_soc: '',
   battery_pack2_soc: '',
   battery_pack3_soc: '',
@@ -132,6 +133,15 @@ const DEFAULT_ENTITIES = {
   deferrable1_label: 'Boiler',
   deferrable0_power: '',
   deferrable1_power: '',
+  mpc_deferrable2: '',
+  mpc_deferrable3: '',
+  mpc_deferrable4: '',
+  deferrable2_label: '',
+  deferrable3_label: '',
+  deferrable4_label: '',
+  deferrable2_power: '',
+  deferrable3_power: '',
+  deferrable4_power: '',
   // MPC Cost
   mpc_cost_fun: '',
   // Actual price entities (live)
@@ -257,6 +267,7 @@ const DEFAULT_CONFIG = {
     chart_range: 'today',
     chart_refresh_interval: '5min',
     chart_mode: 'detailed',
+    chart_layout: 'classic',
     soc_ring_low: 40,
     soc_ring_high: 60,
     kiosk_mode: false,
@@ -394,6 +405,7 @@ class SigConfigStore {
       this._haLoaded = true;
       this._loadFromHA().then(cfg => {
         if (cfg) {
+          this._base = JSON.parse(JSON.stringify(cfg));
           // Only overwrite if HA config is newer than localStorage config
           const localTs = this._config?._ts || 0;
           const haTs = cfg._ts || 0;
@@ -443,6 +455,7 @@ class SigConfigStore {
   get() {
     if (!this._config) {
       this._config = this._load();
+      if (!this._base) this._base = JSON.parse(JSON.stringify(this._config));
       // Recover smart_loads from backup if main config lost them
       if ((!this._config.smart_loads || this._config.smart_loads.length === 0) && this._config.features?.smart_loads) {
         try {
@@ -551,7 +564,29 @@ class SigConfigStore {
       try { localStorage.setItem('genergy_smart_loads_backup', JSON.stringify(config.smart_loads)); } catch(e) {}
     }
     // Write to HA dashboard config (permanent storage) — awaited to prevent stale reads on refresh
-    this._saveToHAPromise = this._saveToHA(config);
+    // (one at a time, so a later save never works from a half-finished earlier one)
+    this._saveToHAPromise = Promise.resolve(this._saveToHAPromise).then(() => this._saveToHA(config));
+  }
+
+  // Another device may have saved since this page loaded its settings. Everything that was not
+  // changed here then takes the stored value, so an old open tab cannot undo settings made elsewhere.
+  _keepOtherChanges(config, stored) {
+    const base = this._base;
+    if (!base || !stored || !((stored._ts || 0) > (base._ts || 0))) return;
+    const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+    const section = (v) => v && typeof v === 'object' && !Array.isArray(v);
+    for (const key of Object.keys(stored)) {
+      if (key[0] === '_') continue;
+      if (section(stored[key]) && section(config[key])) {
+        const from = base[key] || {};
+        for (const k of Object.keys(stored[key])) {
+          if (same(config[key][k], from[k])) config[key][k] = stored[key][k];
+        }
+      } else if (same(config[key], base[key])) {
+        config[key] = stored[key];
+      }
+    }
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify({ ...config, _version: 1, _saved: new Date().toISOString() })); } catch (e) { /* ignore */ }
   }
 
   async _saveToHA(config, retries = 2) {
@@ -560,8 +595,11 @@ class SigConfigStore {
       const dashConfig = await this._hass.callWS({ type: 'lovelace/config', url_path: 'dashboard-sigenergy' });
       const view = dashConfig?.views?.find(v => v.path === 'overview');
       if (view?.cards?.[0]) {
+        this._keepOtherChanges(config, view.cards[0]._sigenergy_config);
         view.cards[0]._sigenergy_config = config;
+        const written = JSON.parse(JSON.stringify(config));
         await this._hass.callWS({ type: 'lovelace/config/save', url_path: 'dashboard-sigenergy', config: dashConfig });
+        this._base = written;
       } else {
         console.warn('SigConfig: dashboard-sigenergy overview view or layout card not found — config only saved to browser localStorage');
       }
@@ -1547,6 +1585,36 @@ document.addEventListener('genergy-modal', (e) => {
         }
         return walk(document, 0);
       }
+      // the Lanes layout is a Genergy card: move it and let it fill the space
+      const _findLaneCard = (root, depth) => {
+        for (const el of depth > 25 ? [] : root.querySelectorAll('*')) {
+          if (el.localName === 'sigenergy-forecast-card' && el.offsetWidth) return el;
+          const found = el.shadowRoot && _findLaneCard(el.shadowRoot, depth + 1);
+          if (found) return found;
+        }
+        return null;
+      };
+      const laneCard = _findLaneCard(document, 0);
+      if (laneCard) {
+        const slot = document.createElement('div');
+        slot.style.height = laneCard.offsetHeight + 'px';
+        laneCard.parentNode.insertBefore(slot, laneCard);
+        new GenergyModal({
+          title: 'Energy Forecast Chart', icon: 'mdi:chart-areaspline', size: 'fullscreen',
+          onClose: () => {
+            // after a rebuild of the dashboard a new card is already in place
+            if (slot.isConnected) slot.parentNode.insertBefore(laneCard, slot);
+            else laneCard.remove();
+            slot.remove();
+            laneCard.fillHeight = undefined;
+          },
+        }).open((body) => {
+          body.style.cssText = 'overflow:hidden auto;padding:0;';
+          body.appendChild(laneCard);
+          requestAnimationFrame(() => { laneCard.fillHeight = Math.max(420, window.innerHeight * (window.innerWidth < 768 ? 1 : 0.9) - 82); });
+        });
+        return;
+      }
       const apexEl = _findApexEl();
       if (!apexEl) {
         console.warn('genergy-modal forecast-chart: no inline apexcharts-card found');
@@ -1613,15 +1681,21 @@ document.addEventListener('genergy-modal', (e) => {
       });
 
       m.open((body) => {
-        body.style.cssText = 'overflow:hidden;display:flex;flex-direction:column;padding:0;';
+        body.style.cssText = 'overflow:hidden auto;display:flex;flex-direction:column;padding:0;';
         apexEl.style.cssText = 'display:block;width:100%;flex:1;';
         body.appendChild(apexEl);
 
         // Expand the chart to fill the modal
-        const expandH = Math.round(window.innerHeight * 0.75);
+        let expandH = Math.round(window.innerHeight * 0.75);
         requestAnimationFrame(() => {
           try {
             const graphDiv = apexEl.shadowRoot?.querySelector('#graph');
+            // what is left under the card's own header, so the time axis and legend stay visible
+            const card = apexEl.shadowRoot?.querySelector('ha-card');
+            if (graphDiv && card) {
+              const free = body.getBoundingClientRect().bottom - body.getBoundingClientRect().top - (card.offsetHeight - graphDiv.offsetHeight) - 12;
+              if (body.clientHeight > 0) expandH = Math.max(320, Math.min(expandH, Math.round(free)));
+            }
             if (graphDiv) {
               // Remember the pre-expand inline values so onClose restores them exactly.
               _graphDiv = graphDiv;
@@ -1901,7 +1975,7 @@ function _genergyBvNum(hass, eid) {
 function _genergyPriceFactorFromUnit(unit) {
   const u = String(unit || '').trim().toLowerCase();
   if (/\/\s*mwh$/.test(u)) return 0.001;
-  if (/^(c|ct|cts|cent|cents|p|pence|öre|ore|øre|rp|gr)\s*\/\s*kwh$/.test(u)) return 0.01;
+  if (/^(c|¢|€c|€ct|c€|eurocent|ct|cts|cent|cents|p|pence|öre|ore|øre|rp|gr)\s*\/\s*kwh$/.test(u)) return 0.01;
   return 1;
 }
 
@@ -3239,7 +3313,8 @@ class SigenergySettingsCard extends HTMLElement {
       'grid_active_power', 'ev_charger_power', 'heat_pump_power', 'inverter_output_power',
       'inverter_rated_power', 'rated_power', 'pv1_power', 'pv2_power', 'pv3_power',
       'pv4_power', 'pv5_power', 'pv6_power', 'haeo_grid_power', 'haeo_solar_power',
-      'haeo_load_power', 'deferrable0_power', 'deferrable1_power'
+      'haeo_load_power', 'deferrable0_power', 'deferrable1_power', 'deferrable2_power', 'deferrable3_power',
+      'deferrable4_power'
     ]);
     const dailyEnergyKeys = new Set([
       'solar_energy_today', 'load_energy_today', 'battery_charge_today',
@@ -3255,7 +3330,10 @@ class SigenergySettingsCard extends HTMLElement {
     if (dailyEnergyKeys.has(key) && isPower) {
       return '⚠️ This field expects daily energy (kWh), not live power (W/kW). Use an HA Energy Dashboard statistic or a daily utility_meter helper.';
     }
-    const priceKeys = new Set(['current_import_price', 'current_export_price', 'buy_price', 'sell_price', 'nordpool', 'em_buy_price', 'em_sell_price']);
+    if (key === 'price_forecast' && !Array.isArray(st?.attributes?.raw_forecast)) {
+      return '⚠️ This field expects a sensor of the Energy Price Forecast EU integration with a raw_forecast list (Current retail price or Price forecast series). This entity has none, so no forecast line is drawn.';
+    }
+    const priceKeys = new Set(['current_import_price', 'current_export_price', 'buy_price', 'sell_price', 'nordpool', 'em_buy_price', 'em_sell_price', 'price_forecast']);
     if (priceKeys.has(key)) {
       const kind = _genergyPriceKind(this._hass, entityId);
       if (kind === 'cost') return '⚠️ This field expects a price per kWh. The selected entity is a running total in ' + this._esc(unit) + ' (a cost or earnings sum), so it is ignored where a price is needed. Pick the sensor that shows the current ' + this._esc(unit) + '/kWh price.';
@@ -3579,6 +3657,8 @@ class SigenergySettingsCard extends HTMLElement {
         ${this._entityRow('Buy Price', 'buy_price', e)}
         ${this._entityRow('Sell Price', 'sell_price', e)}
         ${this._entityRow('Nordpool', 'nordpool', e)}
+        ${this._entityRow('Price Forecast (EPF)', 'price_forecast', e)}
+        <div style="font-size:9px;color:#666;margin:-2px 0 6px;">Optional: the <b>Current retail price</b> or <b>Price forecast series</b> sensor of the <i>Energy Price Forecast EU</i> integration (HACS). Draws its forecast for the hours whose prices are not published yet as a dashed line.</div>
         <div style="margin-top:8px;border-top:1px solid rgba(255,255,255,0.06);padding-top:8px;">
           <div style="font-size:11px;font-weight:600;color:#8892a4;margin-bottom:4px;">Daily Cost / Revenue (No EMS)</div>
           <div style="font-size:9px;color:#666;margin-bottom:4px;">Leave blank to auto-use <code>sensor.imported_energy_total_cost</code> / <code>sensor.exported_energy_total_compensation</code> from the HA Energy Dashboard. Set these if your sensors have different names.</div>
@@ -3654,6 +3734,9 @@ class SigenergySettingsCard extends HTMLElement {
             ${this._entityRow('Deferrable 1', 'mpc_deferrable1', e)}
             <div class="row"><span class="row-label">Label 1</span><input class="row-input" value="${this._esc(e.deferrable1_label||'Boiler')}" data-key="deferrable1_label" /><span class="row-state" style="min-width:40px;"></span></div>
             ${this._entityRow('Actual Power 1', 'deferrable1_power', e)}
+            ${[2, 3, 4].map(n => `${this._entityRow('Deferrable ' + n, 'mpc_deferrable' + n, e)}
+            <div class="row"><span class="row-label">Label ${n}</span><input class="row-input" value="${this._esc(e['deferrable' + n + '_label'] || '')}" placeholder="Deferrable ${n}" data-key="deferrable${n}_label" /><span class="row-state" style="min-width:40px;"></span></div>
+            ${this._entityRow('Actual Power ' + n, 'deferrable' + n + '_power', e)}`).join('')}
           </div>
           ` : ''}
         ` : ''}
@@ -4450,6 +4533,14 @@ class SigenergySettingsCard extends HTMLElement {
                   found.push('Sell price: ' + match);
                   break;
                 }
+              }
+            }
+            // Auto-detect Energy Price Forecast EU (retail price first)
+            if (!cfg2.entities.price_forecast) {
+              const epf = this._epfCandidates()[0];
+              if (epf) {
+                cfg2.entities.price_forecast = epf;
+                found.push('Price forecast (EPF): ' + epf);
               }
             }
             // Auto-detect Nordpool entity
@@ -5424,6 +5515,20 @@ class SigenergySettingsCard extends HTMLElement {
   }
 
   // Assign a candidate to a config key. If 1 enabled → auto-assign. If >1 → store for picker.
+  // Energy Price Forecast EU (HACS): a price sensor with a raw_forecast list. The CO2 series has one too,
+  // so the unit must be money per kWh. The retail price (all-in) is preferred over the bare market price.
+  _epfCandidates() {
+    const st = this._hass?.states || {};
+    const out = Object.keys(st).filter((k) => {
+      if (!k.startsWith('sensor.')) return false;
+      const a = st[k].attributes || {};
+      const u = String(a.unit_of_measurement || '');
+      return Array.isArray(a.raw_forecast) && /\/kwh$/i.test(u) && !/co2|^g/i.test(u);
+    });
+    const retail = (k) => (st[k].attributes || {}).retail_source !== undefined;
+    return out.sort((x, y) => (retail(y) ? 1 : 0) - (retail(x) ? 1 : 0));
+  }
+
   _assignCandidate(key, candidates, cfg2, found) {
     if (!this._candidates) this._candidates = {};
     const enabled = candidates.filter(c => !c.disabled);
@@ -5633,6 +5738,15 @@ class SigenergySettingsCard extends HTMLElement {
       (k) => k.startsWith('sensor.nordpool'),
     ], { domainFilter: 'sensor' });
     this._assignCandidate('nordpool', npCandidates, cfg2, found);
+
+    // Energy Price Forecast EU: the retail price sensor is preferred, so take the first one
+    if (!cfg2.entities.price_forecast) {
+      const epf = this._epfCandidates()[0];
+      if (epf) {
+        cfg2.entities.price_forecast = epf;
+        found.push('price_forecast: ' + epf);
+      }
+    }
 
     if (found.length > 0) this._storeSave(cfg2);
     return found;
@@ -6579,7 +6693,7 @@ class SigenergySettingsCard extends HTMLElement {
     const includeEms = cfg.features?.smart_load_include_ems;
 
     // Entity keys that represent actual end-device power (not system-level)
-    const emsLoadKeys = new Set(['heat_pump_power', 'deferrable0_power', 'deferrable1_power', 'ev_charger_power']);
+    const emsLoadKeys = new Set(['heat_pump_power', 'deferrable0_power', 'deferrable1_power', 'deferrable2_power', 'deferrable3_power', 'deferrable4_power', 'ev_charger_power']);
 
     // Gather all entities already assigned to core/system roles
     const assignedEntities = new Set();
@@ -7131,6 +7245,26 @@ if (Array.isArray(fc) && fc.length) {
 return out;`;
   }
 
+  // Energy Price Forecast EU: raw_forecast holds only the hours not published yet, so the dashed line
+  // continues where the published prices end. With no other import price set, the published hours
+  // (raw_today / raw_tomorrow) are drawn too, from the current slot on.
+  static _priceEpfDG(withPublished) {
+    return `var a = entity.attributes || {};
+var num = function (v) { var x = parseFloat(v); return isNaN(x) ? null : x; };
+var raw = [].concat(${withPublished ? 'a.raw_today || [], a.raw_tomorrow || [], ' : ''}a.raw_forecast || []);
+var out = [], now = Date.now(), last = null;
+raw.forEach(function (p) {
+  var st = new Date(p.start).getTime(), en = new Date(p.end).getTime(), v = num(p.value);
+  if (isNaN(st) || v === null) return;
+  if (isNaN(en)) en = st + 900000;
+  if (en <= now) return;
+  out.push([Math.max(st, now), v]);
+  last = [en, v];
+});
+if (last) out.push(last);
+return out;`;
+  }
+
   _buildApexSeries(e, features, cfg) {
     // A cost total in a live-price slot would be drawn on the price axis: fall back to Buy / Sell Price
     if (this._hass) {
@@ -7409,6 +7543,18 @@ return out;`;
           });
         }
       }
+      // Price forecast from Energy Price Forecast EU (HACS) for the hours not published yet
+      if (e.price_forecast && this._hass?.states?.[e.price_forecast]) {
+        const withPublished = !buyEnt && !e.current_import_price;
+        series.push({
+          entity: e.price_forecast, name: withPublished ? 'Import Price (EPF)' : 'Import Price (forecast)',
+          color: '#FF8A65', type: 'line', extend_to: false, unit: priceUnit,
+          float_precision: 2, stroke_width: 1.5, opacity: 0.9,
+          show: { in_header: false, legend_value: false },
+          data_generator: SigenergySettingsCard._priceEpfDG(withPublished),
+          yaxis_id: 'price', curve: 'stepline', stroke_dash: 2
+        });
+      }
       // Actual prices (separate entities — used when buy/sell are EMHASS-specific and these are the actual Amber/Nordpool sensors)
       if (e.current_import_price && e.current_import_price !== buyEnt) {
         series.push({
@@ -7500,6 +7646,19 @@ return forecast.map(function(d) {
           yaxis_id: 'power', invert: true, float_precision: 0
         });
       }
+      // Optional extra loads. Not auto-detected: they may already be part of another configured plan.
+      [[2, '#5C6BC0'], [3, '#8D6E63'], [4, '#D05CE3']].forEach(([n, color]) => {
+        const id = e['mpc_deferrable' + n];
+        if (!id) return;
+        series.push({
+          entity: id, name: (e['deferrable' + n + '_label'] || 'Deferrable ' + n) + ' (plan)',
+          color, type: 'area', opacity: 0.45, curve: 'stepline',
+          extend_to: false, unit: ' kW', stroke_width: 2, stroke_dash: 0,
+          show: { in_header: false, legend_value: false, in_legend: false },
+          data_generator: "const data = entity.attributes.deferrables_schedule;\nif (!data) return [];\nreturn data.map(d => [new Date(d.date).getTime(), parseFloat(d[entity.entity_id.split('.')[1]] ?? d.mpc_deferrable" + n + ") / 1000]);",
+          yaxis_id: 'power', invert: true, float_precision: 0
+        });
+      });
       // Actual deferrable power
       if (e.deferrable0_power) {
         series.push({
@@ -7553,6 +7712,65 @@ return __pts;`;
     });
 
     return series.filter(s => !s.entity || entityOk(s.entity));
+  }
+
+  // Lanes layout: the series of the classic chart as input for sigenergy-forecast-card
+  _buildLaneChart(chart, e, cfg, theme) {
+    const c = window.GENERGY_LANE_COLORS[theme === 'light' ? 'light' : 'dark'];
+    const series = chart.series, find = (name) => series.find(s => s.name === name), out = [];
+    // base = what it is, sign = +1 when a positive value is a source of power
+    const add = (s, base, color, sign, extra) => {
+      if (s) out.push({ name: s.name, base, entity: s.entity, lane: s.yaxis_id, color, sign, ...(s.data_generator ? { js: s.data_generator } : {}), ...extra });
+    };
+    add(find('Solar'), 'Solar', c.solar, 1);
+    if (find('Solar (plan)')) add(find('Solar (plan)'), 'Solar', c.solar, 1);
+    else ['Solar Forecast', 'Solar Forecast (tomorrow)'].forEach(n => add(find(n), 'Solar', c.solar, 1));
+    add(find('Consumption'), 'Home', c.load, -1);
+    add(find('Load (plan)'), 'Home', c.load, -1);
+    // Appliances: EMHASS loads, EV chargers and the heat pump. Same name = same row; an entity
+    // that is set in two places counts once.
+    const f = cfg.features || {}, seen = new Set(), colors = new Map();
+    const device = (id) => id && ((f.heat_pump && id === e.heat_pump_power) ? 'hp' : id === e.ev_charger_power ? 'ev' : id === e.ev2_charger_power ? 'ev2' : '');
+    const appliance = (label, entity, plan, color) => {
+      const base = 'load:' + label.trim().toLowerCase(), st = this._hass?.states?.[entity];
+      if (!st && !plan) return;
+      if (!colors.has(base)) colors.set(base, color || c.loads.find(k => ![...colors.values()].includes(k)) || c.loads[colors.size % c.loads.length]);
+      const extra = { load: true, label: label.trim() };
+      if (st && !seen.has(entity)) {
+        seen.add(entity);
+        const dev = device(entity);
+        if (dev && !_genergyDeviceInLoad(f, dev)) extra.outside = true;      // not part of the home meter
+        add({ name: extra.label, entity, yaxis_id: 'power' }, base, colors.get(base), -1, extra);
+      }
+      if (plan) add(plan, base, colors.get(base), -1, { load: true, label: extra.label });
+    };
+    [0, 1, 2, 3, 4].forEach(n => {
+      const plan = e['mpc_deferrable' + n] && series.find(s => s.entity === e['mpc_deferrable' + n] && s.data_generator);
+      const real = f.deferrable_loads && (f.ems_provider || (f.emhass ? 'emhass' : 'none')) === 'emhass' && e['deferrable' + n + '_power'];
+      if (plan || real) appliance(e['deferrable' + n + '_label'] || 'Deferrable ' + n, real, plan, c.loads[n]);
+    });
+    if (f.heat_pump) appliance(!cfg.display?.heat_pump_label || cfg.display.heat_pump_label === 'HEAT PUMP' ? 'Heat Pump' : cfg.display.heat_pump_label, e.heat_pump_power);
+    if (f.ev_charger) {
+      const two = Number(f.num_ev_chargers) === 2;
+      appliance(cfg.display?.ev_charger_label || (two ? 'EV 1' : 'EV'), e.ev_charger_power);
+      if (two) appliance(cfg.display?.ev2_charger_label || 'EV 2', e.ev2_charger_power);
+    }
+    add(find('Battery'), 'Battery', c.battery, cfg.features?.battery_positive_charging !== false ? -1 : 1);
+    add(find('Battery (plan)'), 'Battery', c.battery, 1);
+    ['Charge (plan)', 'Discharge (plan)'].forEach(n => add(find(n), 'Battery', c.battery, -1));
+    add(find('Grid'), 'Grid', c.grid, 1);
+    add(find('Grid (plan)'), 'Grid', c.grid, 1);
+    series.filter(s => s.show?.in_chart !== false && (s.yaxis_id === 'soc' || s.yaxis_id === 'price')).forEach(s => {
+      add(s, s.yaxis_id === 'soc' ? 'Level' : /^Export/.test(s.name) ? 'Sell' : 'Buy', c.soc, 1);
+    });
+    return {
+      type: 'custom:sigenergy-forecast-card', title: chart.header?.title, theme: theme === 'light' ? 'light' : 'dark',
+      currency: cfg.pricing?.currency || '€', sun: !!cfg.features?.sunrise_sunset, series: out,
+      decimals: cfg.display?.decimal_places ?? 1, deadband: parseFloat(cfg.display?.battery_deadband_w) || 0,
+      price_colors: cfg.pricing?.show_color_coding !== false,
+      names: { Solar: cfg.display?.solar_label || 'Solar', Home: cfg.display?.home_label || 'Home', Grid: cfg.display?.grid_label || 'Grid' },
+      stats: series.filter(s => s.show?.in_chart === false).map(s => ({ name: s.name, entity: s.entity })),
+    };
   }
 
   _buildYAxes(features, cfg) {
@@ -7617,7 +7835,7 @@ return __pts;`;
         apex_config: { title: { text: 'SOC (%)' }, opposite: true }
       });
     }
-    if (showPrice && !yaxis.find(y => y.id === 'price') && (ent.buy_price || ent.sell_price || ent.current_import_price || ent.current_export_price || ent.nordpool)) {
+    if (showPrice && !yaxis.find(y => y.id === 'price') && (ent.buy_price || ent.sell_price || ent.current_import_price || ent.current_export_price || ent.nordpool || ent.price_forecast)) {
       yaxis.push({
         id: 'price', min: 'auto', max: 'auto', decimals: 2,
         opposite: true,
@@ -8765,7 +8983,11 @@ return __pts;`;
         newCards.push({ ..._sectionDivider('FORECAST', '📈'), view_layout: { 'grid-column': '1 / -1' } });
         const chartStack = [];
         if (f.expandable_forecast) chartStack.push({ type: 'custom:sigenergy-forecast-modal-button' });
-        chartStack.push(apexChart);
+        if (cfg.display?.chart_layout === 'lanes' && _chartMode === 'detailed') {
+          chartStack.push(this._buildLaneChart(apexChart, e, cfg, _resolvedTheme));
+        } else {
+          chartStack.push(apexChart);
+        }
         if (_batteryValueCard) {
           chartStack.push(_statRowWithBatteryValue([selfSuffCard, solarCoverageCard].filter(Boolean)));
         } else if (selfSuffCard && solarCoverageCard) {
@@ -9049,13 +9271,21 @@ return __pts;`;
           <span class="row-state">Simplified hides forecast overlays, prices, and SoC for a cleaner view</span>
         </div>
         <div class="row">
+          <span class="row-label">Chart Layout</span>
+          <select class="row-input" data-key="chart_layout">
+            <option value="classic" ${d.chart_layout!=='lanes'?'selected':''}>Classic (everything in one plot)</option>
+            <option value="lanes" ${d.chart_layout==='lanes'?'selected':''}>Lanes (price, power and battery above each other)</option>
+          </select>
+          <span class="row-state">Used in detailed mode. Lanes has its own time window buttons and always shows live values</span>
+        </div>
+        <div class="row">
           <span class="row-label">Default Range</span>
           <select class="row-input" data-key="chart_range">
             <option value="today" ${d.chart_range==='today'?'selected':''}>Today (midnight anchor)</option>
             <option value="24h" ${d.chart_range==='24h'?'selected':''}>Last 24h (rolling)</option>
             <option value="7d" ${d.chart_range==='7d'?'selected':''}>Last 7 Days (rolling)</option>
           </select>
-          <span class="row-state">Overridden to 48h when forecasts/prices are enabled (detailed mode)</span>
+          <span class="row-state">Classic layout only. Overridden to 48h when forecasts/prices are enabled (detailed mode)</span>
         </div>
         <div class="row">
           <span class="row-label">Refresh Interval</span>
@@ -9065,7 +9295,7 @@ return __pts;`;
             <option value="60s" ${(d.chart_refresh_interval||'5min')==='60s'?'selected':''}>60 seconds</option>
             <option value="5min" ${(d.chart_refresh_interval||'5min')==='5min'?'selected':''}>5 minutes (default — preserves zoom)</option>
           </select>
-          <span class="row-state">Shorter = more live; longer = zoom/pan persists longer between refreshes</span>
+          <span class="row-state">Classic layout only. Shorter = more live; longer = zoom/pan persists longer between refreshes</span>
         </div>
       </div>
       <div class="section">
@@ -9195,7 +9425,7 @@ return __pts;`;
     });
 
     // Input/select changes
-    const STRING_SELECTS = ['sankey_color_theme', 'chart_range', 'chart_refresh_interval', 'chart_mode', 'modal_animation', 'default_forecast_view', 'hp_image_style'];
+    const STRING_SELECTS = ['sankey_color_theme', 'chart_range', 'chart_refresh_interval', 'chart_mode', 'chart_layout', 'modal_animation', 'default_forecast_view', 'hp_image_style'];
     el.querySelectorAll('.row-input:not(.profile-name)').forEach(input => {
       input.addEventListener('change', () => {
         const cfg2 = this._storeGet();
@@ -9227,7 +9457,7 @@ return __pts;`;
         if (key === 'battery_deadband_w') {
           this._syncBatteryDeadbandToDashboard(val);
         }
-        if (key === 'chart_mode' || key === 'chart_range' || key === 'inverter_label' || key === 'ev_range_unit') {
+        if (key === 'chart_mode' || key === 'chart_layout' || key === 'chart_range' || key === 'inverter_label' || key === 'ev_range_unit') {
           this._buildDashboard();
         }
       });
@@ -12891,7 +13121,7 @@ window.customCards.push({
 });
 
 console.info(
-  '%c GENERGY-DASHBOARD %c v2.32.3 ',
+  '%c GENERGY-DASHBOARD %c v2.33.0 ',
   'color: orange; font-weight: bold; background: black',
   'color: white; font-weight: bold; background: dimgray'
 );
@@ -13068,6 +13298,658 @@ window.genergyBuildSunAnnotations = function (sunEntity, enabled) {
   }
   return anns;
 };
+
+// ═══════════════════════════════════════════════════════════
+// Lanes layout of the forecast chart (Settings > Display > Chart Layout).
+// Price, power, appliances and battery level above each other on one time axis. Drawn by
+// Genergy itself: measured values come from Home Assistant's 5-minute statistics (one small
+// request instead of the raw history), plans from the attributes of the plan sensors.
+// ═══════════════════════════════════════════════════════════
+window.GENERGY_LANE_COLORS = {
+  dark: { solar: '#e0a01b', battery: '#12b594', grid: '#ee6a6a', load: '#9b8bf2', soc: '#4a9bf5',
+    loads: ['#f0772f', '#2fb0d6', '#2fbf4a', '#c99a3a', '#ea5f99', '#8fbf4d', '#cf8ae0', '#7fa6bd'], price: [[43, 190, 145], [236, 190, 84], [238, 104, 98]],
+    ink: '#eceef6', muted: 'rgba(236,238,246,0.62)', line: 'rgba(255,255,255,0.075)', zero: 'rgba(255,255,255,0.34)', panel: 'rgba(255,255,255,0.045)', hatch: 'rgba(255,255,255,0.07)', day: '#ffd27a', accent: '#00d4b8', onAccent: '#06251f' },
+  light: { solar: '#d99400', battery: '#00a184', grid: '#e03c3e', load: '#6a4ce2', soc: '#257de0',
+    loads: ['#e8601c', '#0f86a8', '#0a8a1f', '#94661a', '#d6447f', '#5f8a1f', '#a04cb8', '#4d7890'], price: [[20, 160, 115], [222, 165, 40], [222, 70, 66]],
+    ink: '#1d2333', muted: 'rgba(29,35,51,0.66)', line: 'rgba(0,0,0,0.075)', zero: 'rgba(0,0,0,0.34)', panel: 'rgba(0,0,0,0.035)', hatch: 'rgba(0,0,0,0.07)', day: '#ffb300', accent: '#00b8a0', onAccent: '#ffffff' },
+};
+
+const GENERGY_SLOT = 900000;   // one bar = 15 minutes
+const GENERGY_WINDOWS = ['12 h', 'Today', 'Tomorrow', '48 h'], GENERGY_PAST_WINDOWS = ['12 h', 'Today'];   // without any forecast
+
+// Tick step (1, 2 or 5 times a power of ten) giving at most `count` intervals
+function _genergyNiceStep(span, count) {
+  const raw = span / count, pow = Math.pow(10, Math.floor(Math.log10(raw)));
+  return pow * [1, 2, 5, 10].find(m => m * pow >= raw * 0.9999);
+}
+
+// Plan points → one value per quarter, from the next quarter on (the running one is measured).
+// Plans in 30 or 60 minute steps are repeated, plans in shorter steps averaged.
+window.genergyLanePlan = function (points, now) {
+  const p = (points || []).filter(q => q && Number.isFinite(q[0]) && Number.isFinite(q[1])).sort((a, b) => a[0] - b[0]);
+  const out = new Map();
+  if (!p.length) return out;
+  const steps = p.slice(1).map((q, i) => q[0] - p[i][0]).filter(d => d > 0).sort((a, b) => a - b);
+  const step = steps.length ? steps[steps.length >> 1] : GENERGY_SLOT;
+  const next = Math.ceil(now / GENERGY_SLOT) * GENERGY_SLOT;
+  if (step < GENERGY_SLOT) {
+    const n = new Map();
+    p.forEach(([t, v]) => {
+      const s = Math.floor(t / GENERGY_SLOT) * GENERGY_SLOT;
+      if (s < next) return;
+      n.set(s, (n.get(s) || 0) + 1);
+      out.set(s, (out.get(s) || 0) + (v - (out.get(s) || 0)) / n.get(s));
+    });
+    return out;
+  }
+  p.forEach((q, i) => {
+    const stop = p[i + 1] ? Math.min(p[i + 1][0], q[0] + 2 * step) : q[0] + step;
+    for (let t = Math.ceil(q[0] / GENERGY_SLOT) * GENERGY_SLOT; t < stop; t += GENERGY_SLOT) if (t >= next) out.set(t, q[1]);
+  });
+  return out;
+};
+
+// Time-weighted average of stepped points [[time, value|null], ...] between two moments
+window.genergyLaneAverage = function (pts, from, to) {
+  if (!pts || !pts.length || to <= from) return null;
+  let a = 0, b = pts.length;
+  while (a < b) { const m = (a + b) >> 1; if (pts[m][0] <= from) a = m + 1; else b = m; }
+  let sum = 0, time = 0;
+  for (let i = Math.max(0, a - 1); i < pts.length && pts[i][0] < to; i++) {
+    const start = Math.max(from, pts[i][0]), end = Math.min(to, pts[i + 1] ? pts[i + 1][0] : to);
+    if (pts[i][1] !== null && end > start) { sum += pts[i][1] * (end - start); time += end - start; }
+  }
+  return time ? sum / time : null;
+};
+
+class SigenergyForecastCard extends HTMLElement {
+  setConfig(config) {
+    if (!config || !Array.isArray(config.series)) throw new Error('series is required');
+    this._config = { ...config, series: config.series.map(s => ({ ...s })) };      // Home Assistant freezes its copy
+    this._c = window.GENERGY_LANE_COLORS[config.theme === 'light' ? 'light' : 'dark'];
+    this._data = {};          // entity → stepped points in kW, % or price
+    this._plans = {};         // series index → plan points
+    this._planState = {};
+    this._seen = {};
+    this._ready = false;
+    this._loadedAt = 0;
+    this._loading = false;
+    this._win = null;
+    this._pin = this._hover = null;
+    const hass = this._hass;
+    this._hass = null;
+    if (this.shadowRoot) { this._tilesHtml = null; this._frame(); }
+    if (hass) this.hass = hass;
+  }
+
+  static getStubConfig() { return { series: [] }; }
+  getCardSize() { return 11; }
+
+  connectedCallback() {
+    if (!this.shadowRoot) { this.attachShadow({ mode: 'open' }); this._frame(); }
+    this._resize = this._resize || new ResizeObserver(() => { if (this.offsetWidth !== this._drawnWidth) this._draw(); });
+    this._resize.observe(this);
+    this._timer = setInterval(() => this._tick(), 20000);
+    this._visible = this._visible || (() => { if (!document.hidden) this._tick(); });
+    document.addEventListener('visibilitychange', this._visible);
+    this._draw();
+  }
+
+  disconnectedCallback() {
+    this._resize?.disconnect();
+    clearInterval(this._timer);
+    document.removeEventListener('visibilitychange', this._visible);
+  }
+
+  // Height available in the enlarged view; undefined = the normal size
+  set fillHeight(px) { this._fill = px; this._draw(); }
+
+  set hass(hass) {
+    const first = !this._hass, now = Date.now();
+    // a pause in the updates (sleeping tablet, lost connection) leaves a hole: load again
+    if (!first && this._hassAt && now - this._hassAt > 180000) this._loadedAt = 0;
+    this._hass = hass;
+    this._hassAt = now;
+    let changed = first, planned = first;
+    (this._config?.series || []).forEach((s, i) => {
+      const st = hass.states[s.entity];
+      if (s.js) {
+        if (st && this._planState[i] !== st) { this._planState[i] = st; this._readPlan(s, i, st); planned = true; }
+      } else if (st && this._seen[s.entity] !== st) {
+        this._seen[s.entity] = st;
+        changed = true;
+        if (this._ready) this._add(s.entity, new Date(st.last_updated).getTime(), this._number(s, st.state));
+      }
+    });
+    if (first) this._load();
+    if (changed && !this._readTimer) this._readTimer = setTimeout(() => { this._readTimer = null; this._read(); }, first ? 0 : 1000);
+    if (planned) this._soon();
+  }
+
+  _soon() {
+    clearTimeout(this._drawTimer);
+    this._drawTimer = setTimeout(() => this._draw(), 60);
+  }
+
+  _tick() {
+    if (document.hidden || !this._hass) return;
+    if (Date.now() - this._loadedAt > 1800000) this._load();
+    else this._draw();
+  }
+
+  _scale(s) {
+    if (s.lane === 'price') return _genergyPriceFactor(this._hass, s.entity);      // €/MWh, ct/kWh → currency per kWh
+    if (s.lane !== 'power') return 1;
+    const unit = this._hass?.states[s.entity]?.attributes?.unit_of_measurement || '';
+    return unit === 'kW' ? 1 : unit === 'MW' ? 1000 : /wh$/i.test(unit) ? NaN : 0.001;
+  }
+  _number(s, state) { const v = parseFloat(state) * this._scale(s); return Number.isFinite(v) ? v : null; }
+  _add(entity, t, v) {
+    const p = this._data[entity] = this._data[entity] || [];
+    if (!p.length || t > p[p.length - 1][0]) p.push([t, v]);
+  }
+
+  async _readPlan(s, i, entity) {
+    try {
+      const run = s._run = s._run || Object.getPrototypeOf(async function () {}).constructor('entity', 'start', 'end', 'hass', 'moment', s.js);
+      const points = await run(entity, new Date(Date.now() - 43200000), new Date(Date.now() + 172800000), this._hass, window.moment);
+      this._plans[i] = (points || []).map(p => [new Date(p[0]).getTime(), p[1] === null ? NaN : Number(p[1]) * (s.lane === 'price' ? this._scale(s) : 1)]);
+    } catch (err) { console.warn('Genergy forecast: plan of ' + s.name + ' not readable', err); this._plans[i] = []; }
+    this._soon();
+  }
+
+  // Measured values since midnight, and at least 12 hours back
+  async _load() {
+    if (this._loading) return;
+    this._loading = true;
+    this._loadedAt = Date.now();
+    const config = this._config, list = config.series.filter(s => !s.js && s.lane), ids = [...new Set(list.map(s => s.entity))].filter(id => this._hass.states[id]);
+    const midnight = new Date(); midnight.setHours(0, 0, 0, 0);
+    const from = Math.min(midnight.getTime(), this._hour(Date.now()) - 43200000), call = (m) => this._hass.connection.sendMessagePromise(m);
+    try {
+      let stats = {};
+      try {
+        stats = await call({ type: 'recorder/statistics_during_period', start_time: new Date(from).toISOString(), statistic_ids: ids, period: '5minute', types: ['mean'] }) || {};
+      } catch (err) { /* recorder without statistics: raw history below */ }
+      const data = {}, tail = {};
+      list.forEach(s => {
+        const scale = this._scale(s), pts = data[s.entity] = [], ms = (v) => typeof v === 'number' ? v : new Date(v).getTime();
+        let end = null;
+        (stats[s.entity] || []).forEach(r => {
+          const start = ms(r.start), v = r.mean === null || r.mean === undefined ? null : r.mean * scale;
+          if (end !== null && start > end + 1000) pts.push([end, null]);
+          pts.push([start, Number.isFinite(v) ? v : null]);
+          end = ms(r.end);
+        });
+        // statistics run a few minutes behind; an entity without them gets its history
+        tail[s.entity] = end !== null && Date.now() - end < 3600000 ? end : from;
+      });
+      const groups = new Map();
+      ids.forEach(id => { const k = tail[id]; groups.set(k, [...(groups.get(k) || []), id]); });
+      for (const [start, entities] of groups) {
+        const raw = await call({ type: 'history/history_during_period', start_time: new Date(start).toISOString(), entity_ids: entities, minimal_response: true, no_attributes: true, significant_changes_only: false }) || {};
+        list.filter(s => entities.includes(s.entity)).forEach(s => {
+          const pts = data[s.entity] = data[s.entity].filter(p => p[0] < start);
+          (raw[s.entity] || []).forEach(r => { const t = Math.max(start, (r.lu ?? r.lc) * 1000), v = this._number(s, r.s); if (pts.length && pts[pts.length - 1][0] === t) pts[pts.length - 1][1] = v; else pts.push([t, v]); });
+        });
+      }
+      // states that arrived meanwhile
+      list.forEach(s => {
+        const st = this._hass.states[s.entity], pts = data[s.entity], t = st && new Date(st.last_updated).getTime();
+        if (st && (!pts.length || t > pts[pts.length - 1][0])) pts.push([t, this._number(s, st.state)]);
+      });
+      if (config !== this._config) return;      // replaced meanwhile
+      this._data = data;
+      this._ready = true;
+      this._failed = false;
+    } catch (err) {
+      if (config !== this._config) return;
+      console.warn('Genergy forecast: history not loaded', err);
+      this._failed = true;
+      this._loadedAt = Date.now() - 1770000;      // again in half a minute
+    }
+    this._loading = false;
+    this._draw();
+  }
+
+  get _future() { return this._config.series.some(s => s.js); }
+  get _windows() { return this._future ? GENERGY_WINDOWS : GENERGY_PAST_WINDOWS; }
+  get _window() {
+    if (this._win) return this._win;
+    let w = null;
+    try { w = localStorage.getItem('genergy_forecast_window'); } catch (e) { /* storage blocked */ }
+    return this._win = this._windows.includes(w) ? w : this._future ? '48 h' : 'Today';
+  }
+
+  _span(now) {
+    const d = new Date(now), day = (n) => new Date(d.getFullYear(), d.getMonth(), d.getDate() + n).getTime(), h = this._hour(now);
+    if (this._window === 'Today') return [day(0), day(1)];
+    if (this._window === 'Tomorrow') return [day(1), day(2)];
+    if (!this._future) return [h - 39600000, h + 3600000];
+    return this._window === '12 h' ? [h - 7200000, h + 36000000] : [h - 43200000, h + 129600000];
+  }
+
+  // Everything per quarter, for the whole loaded range
+  _model(now) {
+    const S = this._config.series, slots = new Map(), current = Math.floor(now / GENERGY_SLOT) * GENERGY_SLOT;
+    const slot = (t, plan) => { let q = slots.get(t); if (!q) slots.set(t, q = { t, plan, up: {}, down: {}, home: null, grid: null }); return q; };
+    const put = (t, plan, s, v) => { if (Math.abs(v) >= 0.01) { const m = v > 0 ? slot(t, plan).up : slot(t, plan).down; m[s.base] = (m[s.base] || 0) + Math.abs(v); } };
+    const power = S.map((s, i) => ({ s, i })).filter(x => x.s.lane === 'power');
+    let from = Infinity;
+    Object.values(this._data).forEach(p => { if (p.length) from = Math.min(from, p[0][0]); });
+    from = Math.ceil((from - 60000) / GENERGY_SLOT) * GENERGY_SLOT;
+    for (let t = from; t <= current; t += GENERGY_SLOT) {
+      let loads = 0, outside = 0;
+      const avg = (s) => window.genergyLaneAverage(this._data[s.entity], t, Math.min(t + GENERGY_SLOT, now));
+      power.filter(x => !x.s.js && x.s.load).forEach(({ s }) => { const v = avg(s); if (v > 0.01) { if (s.outside) outside += v; else loads += v; put(t, false, s, -v); } });
+      power.filter(x => !x.s.js && !x.s.load).forEach(({ s }) => {
+        const v = avg(s);
+        if (v === null) return;
+        slot(t, false);
+        if (s.base === 'Home') { slot(t, false).home = Math.max(v, 0) + outside; put(t, false, s, -Math.max(0, v - loads)); return; }   // most loads are part of the meter reading
+        if (s.base === 'Grid') slot(t, false).grid = v * s.sign;
+        put(t, false, s, v * s.sign);
+      });
+    }
+    let end = 0;
+    power.filter(x => x.s.js).forEach(({ s, i }) => {
+      window.genergyLanePlan(this._plans[i], now).forEach((v, t) => {
+        end = Math.max(end, t + GENERGY_SLOT);
+        const q = slot(t, true);
+        if (s.base === 'Grid') q.grid = (q.grid || 0) + v * s.sign;
+        if (s.base === 'Home' || s.load) q.home = (q.home || 0) + Math.abs(v);
+        put(t, true, s, v * s.sign);
+      });
+    });
+    // stepped lines: measured up to now, then the first plan that knows the moment
+    const line = (base) => {
+      const real = S.find(s => s.lane !== 'power' && s.base === base && !s.js), plans = S.map((s, i) => ({ s, i })).filter(x => x.s.lane !== 'power' && x.s.base === base && x.s.js)
+        .map(x => window.genergyLanePlan(this._plans[x.i], now - GENERGY_SLOT));
+      return (t) => {
+        if (t <= current && real) { const v = window.genergyLaneAverage(this._data[real.entity], t, Math.min(t + GENERGY_SLOT, now)); if (v !== null || t < current) return v; }
+        for (const p of plans) if (p.has(t)) return p.get(t);
+        return null;
+      };
+    };
+    const model = { now, current, slots, end, buy: line('Buy'), sell: line('Sell'), soc: line('Level'), runs: [] };
+    // runs of the appliances, with short breaks (defrosting, a soak) closed
+    [...new Set(power.filter(x => x.s.load).map(x => x.s.base))].forEach(base => {
+      const s = power.find(x => x.s.base === base).s;
+      let run = null;
+      [...slots.values()].sort((a, b) => a.t - b.t).forEach(q => {
+        const v = q.down[base] || 0;
+        if (v < 0.05) return;
+        if (!run || q.t - run.end > GENERGY_SLOT || run.plan !== q.plan) model.runs.push(run = { base, label: s.label, color: s.color, plan: q.plan, start: q.t, end: q.t, kwh: 0 });
+        run.end = q.t + GENERGY_SLOT;
+        run.kwh += v / 4;
+      });
+    });
+    return model;
+  }
+
+  _frame() {
+    const c = this._c, esc = this._esc;
+    this.shadowRoot.innerHTML = `<style>
+      :host{display:block}
+      ha-card{display:block;position:relative;background:var(--ha-card-background,var(--card-background-color,#23283a));border:1px solid var(--divider-color,rgba(92,156,230,.12));border-radius:16px;color:${c.ink};padding:14px 16px 10px;box-sizing:border-box;overflow:hidden}
+      .top{display:flex;align-items:center;justify-content:space-between;gap:10px 16px;flex-wrap:wrap}
+      .title{font-size:15px;font-weight:600}.when{font-size:12px;color:${c.muted};margin-top:2px;font-variant-numeric:tabular-nums}.when b{color:${c.accent};font-weight:600}
+      .seg{display:flex;gap:2px;padding:3px;border-radius:10px;background:${c.panel}}
+      .seg button{all:unset;box-sizing:border-box;text-align:center;padding:6px 13px;border-radius:8px;font-size:12px;font-weight:500;cursor:pointer;color:${c.muted};transition:background .15s,color .15s}
+      .seg button:hover{color:${c.ink}}.seg button[aria-pressed=true]{background:${c.accent};color:${c.onAccent};font-weight:600}
+      .seg button:focus-visible,.tile:focus-visible,svg:focus-visible{outline:2px solid ${c.accent};outline-offset:1px}
+      .tiles{display:grid;grid-template-columns:repeat(var(--n),minmax(0,1fr));gap:8px;margin:12px 0 8px}
+      .tile{all:unset;box-sizing:border-box;background:${c.panel};border-radius:10px;padding:8px 10px 7px;min-width:0;border-left:3px solid var(--k,transparent);transition:opacity .15s,background .15s;cursor:default}
+      .tile[data-k]{cursor:pointer}.tile[aria-pressed=true]{background:${c.hatch}}
+      .tile .l,.tile .s{font-size:11px;color:${c.muted};white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-height:14px;line-height:14px}
+      .tile .v{font-size:19px;font-weight:600;line-height:25px;font-variant-numeric:tabular-nums;white-space:nowrap}.tile .v small{font-size:11px;font-weight:400;color:${c.muted};margin-left:3px}
+      .old{opacity:.4}
+      .sum{display:flex;flex-wrap:wrap;gap:1px 14px;font-size:12px;color:${c.muted};min-height:17px}.sum b{color:${c.ink};font-weight:600;font-variant-numeric:tabular-nums}
+      svg{display:block;width:100%;touch-action:pan-y;user-select:none;-webkit-user-select:none;cursor:crosshair;margin-top:4px;border-radius:6px}
+      svg:focus:not(:focus-visible){outline:none}
+      svg text{font-family:inherit;pointer-events:none}svg text.h{paint-order:stroke;stroke:var(--ha-card-background,var(--card-background-color,#23283a));stroke-width:4px;stroke-linejoin:round}
+      svg.focus [data-k]{opacity:.13;transition:opacity .15s}svg.focus [data-k].on{opacity:1}
+      @media(prefers-reduced-motion:reduce){*{transition:none!important}}
+      .narrow{padding:12px 10px 8px}.narrow .seg{width:100%}.narrow .seg button{flex:1;padding:9px 2px}.narrow .tiles{gap:6px}.narrow .tile{padding:6px 7px 5px}.narrow .tile .v{font-size:16px;line-height:21px}.narrow .tile .s{font-size:10px}
+    </style><ha-card><div class="top"><div><div class="title">${esc(this._config.title || 'Forecast')}</div><div class="when"></div></div><div class="seg" role="group" aria-label="Time window"></div></div>
+      <div class="tiles"></div><div class="sum"></div><svg tabindex="0" role="img" aria-label="Forecast chart: arrow keys move through the quarters"></svg></ha-card>`;
+    const $ = (q) => this.shadowRoot.querySelector(q);
+    this._windows.forEach(name => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.tabIndex = 0;
+      b.textContent = name;
+      b.addEventListener('click', () => {
+        try { localStorage.setItem('genergy_forecast_window', name); } catch (e) { /* not remembered */ }
+        this._win = name;
+        this._hover = null;
+        this._draw();
+        if (!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) this._svg.animate?.([{ opacity: 0.3 }, { opacity: 1 }], { duration: 180, easing: 'ease-out' });
+      });
+      $('.seg').appendChild(b);
+    });
+    const svg = this._svg = $('svg');
+    const point = (ev) => { if (!this._at) return; const t = this._at(ev.clientX - svg.getBoundingClientRect().left); if (t !== this._hover) { this._hover = t; this._read(); } };
+    svg.addEventListener('pointermove', point);
+    svg.addEventListener('pointerdown', (ev) => {
+      const before = this._hover;
+      point(ev);
+      if (ev.pointerType !== 'mouse' && before && before === this._hover) { this._hover = null; this._read(); }   // tap again: back to now
+    });
+    svg.addEventListener('pointerleave', (ev) => { if (ev.pointerType === 'mouse') { this._hover = null; this._read(); } });
+    svg.addEventListener('keydown', (ev) => {
+      const step = { ArrowLeft: -1, ArrowRight: 1 }[ev.key];
+      if (ev.key === 'Escape' && this._hover) { this._hover = null; ev.stopPropagation(); } else if (step && this._m) {
+        const [a, b] = this._span(this._m.now), start = this._hover ?? Math.min(b - GENERGY_SLOT, Math.max(a, this._m.current));
+        this._hover = Math.min(b - GENERGY_SLOT, Math.max(a, start + step * GENERGY_SLOT));
+        ev.preventDefault();
+      } else return;
+      this._read();
+    });
+    const tiles = $('.tiles');
+    const key = (ev) => ev.target.closest?.('.tile')?.dataset.k;
+    tiles.addEventListener('pointerover', (ev) => { if (ev.pointerType === 'mouse') this._light(key(ev) || this._pin); });
+    tiles.addEventListener('pointerleave', () => this._light(this._pin));
+    tiles.addEventListener('click', (ev) => { const k = key(ev); if (k) { this._pin = this._pin === k ? null : k; this._light(this._pin); this._read(); } });
+  }
+
+  _width(s, size) {
+    const x = this._pen = this._pen || document.createElement('canvas').getContext('2d');
+    x.font = size + 'px ' + getComputedStyle(this._svg).fontFamily;
+    return x.measureText(s).width;
+  }
+  _hour(t) { return new Date(t).setMinutes(0, 0, 0); }      // whole hour on the wall clock
+  _esc(v) { return String(v).replace(/[&<>"']/g, ch => '&#' + ch.charCodeAt(0) + ';'); }
+  _money(v, digits) { return (v < 0 && Number(Math.abs(v).toFixed(digits)) ? '-' : '') + (/[\p{L}]$/u.test(this._config.currency) ? this._config.currency + ' ' : this._config.currency) + Math.abs(v).toFixed(digits); }
+  // Decimals of a price per kWh: 0.254 euro, 2.54 krona, 35.4 yen
+  _digits() { return this._top >= 20 ? 0 : this._top >= 5 ? 1 : 2; }
+  // 12 or 24 hours as set in the Home Assistant profile ("language": the habit of the home's country)
+  _twelve() {
+    const l = this._hass?.locale || {}, lang = l.language || 'en', country = this._hass?.config?.country, set = [l.time_format, lang, country].join();
+    if (this._clockSet !== set) {
+      this._clockSet = set;
+      let h12 = l.time_format === '12';
+      if (!['12', '24'].includes(l.time_format)) {
+        const tag = l.time_format === 'system' ? undefined : country && /^[a-z]{2}$/i.test(lang) ? lang + '-' + country : lang;
+        try { h12 = !!new Intl.DateTimeFormat(tag, { hour: 'numeric' }).resolvedOptions().hour12; } catch (err) { h12 = false; }
+      }
+      this._h12 = h12;
+    }
+    return this._h12;
+  }
+  _clock(t, short) {
+    const d = new Date(t), m = String(d.getMinutes()).padStart(2, '0'), h = d.getHours();
+    if (!this._twelve()) return String(h).padStart(2, '0') + ':' + m;
+    return (h % 12 || 12) + (short && m === '00' ? '' : ':' + m) + (h < 12 ? ' AM' : ' PM');
+  }
+  _day(t) { return new Date(t).toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' }).replace(',', ''); }
+
+  // Point at a tile: its colour stays, the rest fades
+  _light(k) {
+    this._svg.classList.toggle('focus', !!k);
+    this._svg.querySelectorAll('[data-k]').forEach(el => el.classList.toggle('on', el.dataset.k === k || (k === 'Home' && el.dataset.load !== undefined)));
+  }
+
+  // Tiles: the present, or the quarter pointed at
+  _read() {
+    if (!this._hass || !this._m || !this.shadowRoot) return;
+    const m = this._m, t = this._hover, c = this._c, S = this._config.series, esc = this._esc, q = t ? m.slots.get(t) : null, future = t > m.current;
+    const live = (base) => { const s = S.find(x => !x.js && x.base === base); const v = s && this._hass.states[s.entity] ? this._number(s, this._hass.states[s.entity].state) : null; return v === null ? null : v * (s.lane === 'power' && base !== 'Home' ? s.sign : 1); };
+    const has = (base) => S.some(s => s.base === base);
+    const net = (base) => t ? (q && (!future || S.some(s => s.js && s.base === base)) ? (q.up[base] || 0) - (q.down[base] || 0) : null) : live(base);
+    const dec = this._config.decimals ?? 1, names = { Solar: 'Solar', Home: 'Home', Grid: 'Grid', ...this._config.names }, still = Math.max(0.02, (this._config.deadband || 0) / 1000);
+    const tiles = [], kw = (v) => v === null ? ['–', ''] : [Math.abs(v).toFixed(dec), 'kW'];
+    const add = (label, [value, unit], sub, color, k, old) => tiles.push(`<${k ? 'button type="button" tabindex="0"' : 'div'} class="tile${old ? ' old' : ''}" ${k ? `data-k="${k}" aria-pressed="${this._pin === k}"` : ''} style="--k:${color || 'transparent'}"><div class="l">${esc(label)}</div><div class="v">${esc(value)}<small>${esc(unit)}</small></div><div class="s">${esc(sub || '')}</div></${k ? 'button' : 'div'}>`);
+    const way = (v, up, down, min = 0.02) => v === null || Math.abs(v) < min ? '' : v > 0 ? up : down;
+    if (has('Solar')) add(names.Solar, kw(net('Solar')), '', c.solar, 'Solar');
+    if (has('Home')) {
+      const loads = [...new Map(S.filter(s => s.load).map(s => [s.base, s.label]))].map(([b, l]) => [l, t ? (q?.down[b] || 0) : Math.abs(live(b) || 0)]).filter(x => x[1] >= 0.05).sort((x, y) => y[1] - x[1]);
+      const extra = S.filter(s => s.outside).reduce((p, s) => p + Math.max(0, live(s.base) || 0), 0), now = live('Home');
+      add(names.Home, kw(t ? q ? q.home : null : now === null ? null : now + extra), loads.map(x => x[0] + ' ' + x[1].toFixed(dec)).join(', '), c.load, 'Home');
+    }
+    if (has('Battery')) { const v = net('Battery'); add('Battery', kw(v), way(v, 'discharging', 'charging', still), c.battery, 'Battery'); }
+    if (has('Grid')) { const v = net('Grid'); add(names.Grid, kw(v), way(v, 'buying', 'selling'), c.grid, 'Grid'); }
+    if (has('Level')) { const v = t ? m.soc(t) : live('Level'); add('Battery level', v === null ? ['–', ''] : [String(Math.round(v)), '%'], '', c.soc, 'Level'); }
+    if (has('Buy')) {
+      const v = t ? m.buy(t) : live('Buy') ?? m.buy(m.current), s = t ? m.sell(t) : live('Sell') ?? m.sell(m.current);
+      add('Price', v === null ? ['–', ''] : [this._money(v, this._digits() + 1), ''], s === null ? '' : (this._narrow ? 'sell ' : 'selling ') + this._money(s, this._digits() + 1), v === null || !this._tint ? null : this._tint(v), 'Price');
+    }
+    (this._config.stats || []).forEach(s => {
+      const st = this._hass.states[s.entity], v = parseFloat(st?.state), unit = st?.attributes?.unit_of_measurement || '';
+      const [, name, today] = s.name.match(/^(.*?)(?: (Today))?$/);
+      add(name, !Number.isFinite(v) ? ['–', ''] : !unit || unit === this._config.currency || /^[A-Z]{3}$/.test(unit) ? [this._money(v, 2), ''] : [v.toFixed(2), unit], today ? 'today so far' : '', null, null, !!t);
+    });
+    const box = this.shadowRoot.querySelector('.tiles');
+    box.style.setProperty('--n', this._narrow ? 4 : tiles.length);
+    const active = this.shadowRoot.activeElement?.dataset?.k, html = tiles.join('');
+    if (html !== this._tilesHtml) { box.innerHTML = this._tilesHtml = html; if (active) box.querySelector(`[data-k="${active}"]`)?.focus(); }
+    const nothing = t && !q && m.buy(t) === null ? (m.end && t >= m.end ? this._planner ? ' · no plan yet' : ' · no forecast' : ' · no data') : '';
+    this.shadowRoot.querySelector('.when').innerHTML = t ? `<b>${this._day(t)} ${this._clock(t)}-${this._clock(t + GENERGY_SLOT)}</b>${nothing || (future ? this._planner ? ' · plan' : ' · forecast' : ' · measured')}` : `Now · ${this._clock(Date.now())}`;
+    this._cursor?.(t);
+  }
+
+  // An energy plan (EMHASS, HAEO), or only a solar forecast / prices
+  get _planner() { return this._config.series.some(s => s.js && s.lane === 'power' && s.base !== 'Solar'); }
+
+  _draw() {
+    const svg = this._svg, W = svg?.clientWidth;
+    if (!this._hass || !W || !this._config) return;
+    this._drawnWidth = this.offsetWidth;
+    const c = this._c, narrow = this._narrow = this.offsetWidth < 600, now = Date.now(), m = this._m = this._model(now), [a, b] = this._span(now), S = this._config.series, esc = this._esc;
+    this.shadowRoot.querySelector('ha-card').classList.toggle('narrow', narrow);
+    this.shadowRoot.querySelectorAll('.seg button').forEach(x => x.setAttribute('aria-pressed', x.textContent === this._window));
+    this._sum(m, a, b);
+    this._read();                          // the tiles take their height first
+
+    const hasPrice = S.some(s => s.base === 'Buy'), hasSoc = S.some(s => s.base === 'Level'), hasPower = S.some(s => s.lane === 'power');
+    const highPrice = hasPower ? 78 : 200, highPower = !hasPower ? 0 : narrow ? 200 : 236;
+    const rows = [...new Set(m.runs.filter(r => r.end > a && r.start < b).map(r => r.base))];
+    const names = S.filter(s => s.load).map(s => s.label.length), room = Math.max(0, ...names);
+    const L = narrow ? 58 : Math.min(116, Math.max(64, Math.round(room * 6.1 + 12))), R = narrow ? 6 : 10, rowH = 24, head = 24, gap = 14;
+    const fixed = 22 + (hasPrice ? head + gap : 0) + (hasPower ? head : -gap) + (rows.length ? head + rows.length * rowH + gap - 4 : 0) + (hasSoc ? head + gap : 0) + 24;
+    let flex = (hasPrice ? highPrice : 0) + highPower + (hasSoc ? 82 : 0);
+    if (this._fill) flex = Math.max(flex * 0.75, this._fill - (this.shadowRoot.querySelector('ha-card').offsetHeight - (svg.clientHeight || 0)) - fixed);
+    const unit = flex / (((hasPrice ? highPrice : 0) + highPower + (hasSoc ? 82 : 0)) || 1);
+    const X = (t) => Math.round(L + (t - a) / (b - a) * (W - L - R)), out = [], ink = [], n1 = (v) => v.toFixed(1);
+    const text = (x, y, s, o = {}) => ink.push(`<text${o.h ? ' class="h"' : ''} x="${n1(x)}" y="${n1(y)}" fill="${o.c || c.muted}" font-size="${o.z || 11}" text-anchor="${o.a || 'start'}" font-weight="${o.w || 400}"${o.k ? ` data-k="${esc(o.k)}"` : ''}>${esc(s)}</text>`);
+    const rule = (y, color) => out.push(`<line x1="${L}" x2="${W - R}" y1="${Math.round(y) + 0.5}" y2="${Math.round(y) + 0.5}" stroke="${color || c.line}"/>`);
+    const title = (y, s) => text(L, y - 9, s, { c: c.ink, z: 12, w: 600, h: 1 });
+    const top = 22;
+    let y = top;
+    const lanes = {};
+    if (hasPrice) { y += head; lanes.price = [y, highPrice * unit]; y += highPrice * unit + gap; }
+    if (hasPower) { y += head; lanes.power = [y, highPower * unit]; y += lanes.power[1] + gap; }
+    if (rows.length) { y += head; lanes.rows = [y, rows.length * rowH]; y += lanes.rows[1] + gap - 4; }
+    if (hasSoc) { y += head; lanes.soc = [y, 82 * unit]; y += 82 * unit + gap; }
+    const bottom = y - gap + 4, H = bottom + 22;
+
+    // background: daylight, hours, midnight, and the part without a plan
+    const stop = Math.max(a, now, m.end), open = S.some(s => s.js && s.lane === 'power') && stop < b - 2 * GENERGY_SLOT, lit = open ? stop : b;
+    if (this._config.sun) {
+      let rise = null;
+      window.genergyBuildSunAnnotations(this._hass.states['sun.sun'], true).sort((p, q) => p.x - q.x).forEach(s => {
+        if (s.label.text.includes('☀')) { rise = s.x; return; }
+        if (rise !== null && s.x > a && rise < lit) { const x = X(Math.max(rise, a)); out.push(`<rect x="${x}" y="${top}" width="${X(Math.min(s.x, lit)) - x}" height="${n1(bottom - top)}" fill="${c.day}" opacity=".05"/>`); }
+        rise = null;
+      });
+    }
+    const every = [1, 2, 3, 4, 6, 12].find(k => (b - a) / 3600000 / k * (narrow ? 50 : 66) < W - L) || 12, used = [];
+    const days = [], hours = [];
+    for (let t = a; t < b; t += 3600000) { const h = new Date(t).getHours(); if (h === 0) days.push(t); else if (h % every === 0) hours.push(t); }
+    days.forEach(t => { const x = X(t), w = 66, at = Math.min(W - R - w, Math.max(L, x - (t === a ? 0 : w / 2))); used.push([at - 4, at + w + 4]); if (t !== a) out.push(`<line x1="${x + 0.5}" x2="${x + 0.5}" y1="${top}" y2="${n1(bottom)}" stroke="${c.zero}"/>`); text(at + (t === a ? 0 : w / 2), bottom + 16, this._day(t), { c: c.ink, w: 600, a: t === a ? 'start' : 'middle' }); });
+    hours.forEach(t => { const x = X(t); out.push(`<line x1="${x + 0.5}" x2="${x + 0.5}" y1="${top}" y2="${n1(bottom)}" stroke="${c.line}"/>`); if (!used.some(u => x + 16 > u[0] && x - 16 < u[1]) && x + 14 < W) text(Math.max(x, L + 12), bottom + 16, this._clock(t, true), { a: 'middle' }); });
+    if (open) { const x = X(stop); out.push(`<rect x="${x}" y="${top}" width="${W - R - x}" height="${n1(bottom - top)}" fill="url(#none)"/>`); }
+
+    const shape = (list, base, plan, k, load) => {
+      if (!list.length) return;
+      let d = '';
+      let i = 0;
+      while (i < list.length) {
+        let j = i;
+        while (list[j + 1] && list[j + 1][0] === list[j][0] + GENERGY_SLOT) j++;
+        let fore = 'M' + X(list[i][0]) + ' ' + n1(list[i][2]), back = '';
+        for (let n = i; n <= j; n++) {
+          const [t, inner, outer] = list[n], x0 = X(t), x1 = X(t + GENERGY_SLOT);
+          fore += 'V' + n1(outer) + 'H' + x1;
+          back = 'H' + x1 + 'V' + n1(inner) + 'H' + x0 + back;
+        }
+        d += fore + 'V' + n1(list[j][1]) + back.replace(/^H[\d.-]+V[\d.-]+/, '') + 'Z';
+        i = j + 1;
+      }
+      out.push(`<path data-k="${esc(k)}"${load ? ' data-load' : ''} d="${d}" fill="${base}" fill-opacity="${plan ? 0.42 : 0.95}" ${plan ? `stroke="${base}" stroke-opacity=".85" stroke-width="1" stroke-linejoin="round"` : ''}/>`);
+    };
+
+    // price: colour and height both say how expensive it is
+    if (hasPrice) {
+      const [y0, h] = lanes.price, all = [], shown = [];
+      for (let t = Math.min(a, now - 43200000 - now % GENERGY_SLOT); t < Math.max(b, m.end || 0); t += GENERGY_SLOT) { const v = m.buy(t); if (v !== null) { all.push(v); if (t >= a && t < b) shown.push([t, v, m.sell(t)]); } }
+      const lo = Math.min(...all), hi = Math.max(...all), known = this._top;
+      this._top = all.length ? Math.max(Math.abs(lo), Math.abs(hi)) : 0;
+      if (known !== this._top) this._tilesHtml = null;
+      const spread = Math.max(hi - lo, 0.03);
+      const tint = this._tint = (v) => { if (this._config.price_colors === false) return c.accent; const f = Math.min(1, Math.max(0, (v - lo) / spread)) * 2, k = f < 1 ? 0 : 1, p = c.price; return `rgb(${p[k].map((w, i) => Math.round(w + (p[k + 1][i] - w) * (f - k))).join(',')})`; };
+      const values = shown.flatMap(p => p[2] === null ? [p[1]] : [p[1], p[2]]), max = Math.max(0.05, ...values) * 1.2, min = Math.min(0, ...values), low = min < -0.01 ? min * 1.12 : 0, Y = (v) => y0 + h * (max - v) / (max - low);
+      title(y0, narrow || !S.some(s => s.base === 'Sell') ? 'Price per kWh' : 'Price per kWh, selling price as line');
+      const step = _genergyNiceStep(max - low, 3);
+      for (let v = Math.ceil(low / step) * step; v <= max; v += step) { rule(Y(v), Math.abs(v) < 1e-9 ? c.zero : null); text(L - 6, Y(v) + 4, this._money(v, this._digits()), { a: 'end' }); }
+      if (shown.length) {
+        const stops = [];
+        shown.forEach((p, i) => { const f = (t) => ((X(t) - L) / (W - L - R) * 100).toFixed(2) + '%', col = tint(p[1]); if (!i || col !== tint(shown[i - 1][1]) || i === shown.length - 1) stops.push(`<stop offset="${f(p[0] + GENERGY_SLOT / 2)}" stop-color="${col}"/>`); });
+        out.push(`<defs><linearGradient id="gp" gradientUnits="userSpaceOnUse" x1="${L}" x2="${W - R}" y1="0" y2="0">${stops.join('')}</linearGradient></defs>`);
+        [false, true].forEach(plan => {
+          const part = shown.filter(p => (p[0] > m.current) === plan);
+          let area = '', edge = '', sell = '', prev = null, prevSell = null;
+          part.forEach(p => {
+            const x0 = X(p[0]), x1 = X(p[0] + GENERGY_SLOT), joined = prev === p[0] - GENERGY_SLOT;
+            area += `M${x0} ${n1(Y(0))}V${n1(Y(p[1]))}H${x1}V${n1(Y(0))}Z`;
+            edge += (joined ? 'V' : `M${x0} `) + n1(Y(p[1])) + 'H' + x1;
+            if (p[2] !== null) { sell += (joined && prevSell === prev ? 'V' : `M${x0} `) + n1(Y(p[2])) + 'H' + x1; prevSell = p[0]; }
+            prev = p[0];
+          });
+          out.push(`<g data-k="Price"><path d="${area}" fill="url(#gp)" fill-opacity="${plan ? 0.32 : 0.55}" shape-rendering="crispEdges"/><path d="${edge}" fill="none" stroke="url(#gp)" stroke-width="2"/><path d="${sell}" fill="none" stroke="${c.ink}" stroke-opacity=".6" stroke-width="1.2"${plan ? ' stroke-dasharray="4 3"' : ''}/></g>`);
+        });
+        const near = spread * 0.02, vals = shown.map(p => p[1]), top1 = Math.max(...vals), low1 = Math.min(...vals);
+        if (top1 - low1 > 0.015) [shown.find(p => p[1] >= top1 - near), shown.find(p => p[1] <= low1 + near)].forEach((p, n, both) => {
+          if (n && Math.abs(X(p[0]) - X(both[0][0])) < 52) return;      // would cover the first
+          // above the highest bar under the label
+          const x = Math.min(W - R - 18, Math.max(L + 18, X(p[0] + GENERGY_SLOT / 2))), over = shown.filter(q => X(q[0] + GENERGY_SLOT) > x - 18 && X(q[0]) < x + 18).map(q => q[1]);
+          text(x, Y(Math.max(0, ...over)) - 5, this._money(p[1], this._digits()), { c: c.ink, z: 12, w: 600, a: 'middle', k: 'Price', h: 1 });
+        });
+      }
+    }
+
+    // power: stacked, sources up and use down
+    if (hasPower) {
+      const [y0, h] = lanes.power, vis = [...m.slots.values()].filter(q => q.t >= a && q.t < b).sort((p, q) => p.t - q.t), sum = (o) => Object.values(o).reduce((p, q) => p + q, 0);
+      const up = Math.max(0.6, ...vis.map(q => sum(q.up))) * 1.06, down = Math.max(0.6, ...vis.map(q => sum(q.down))) * 1.06, k = h / (up + down), zero = y0 + up * k, step = _genergyNiceStep(up + down, 5);
+      title(y0, narrow ? 'Power (sources up, use down)' : 'Power, where it comes from (up) and where it goes (down)');
+      for (let v = -Math.floor(down / step) * step; v <= up + 1e-9; v += step) { const z = Math.abs(v) < 1e-9; if (!z) rule(zero - v * k); text(L - 6, zero - v * k + 4, z ? '0' : Number(Math.abs(v).toFixed(2)) + ' kW', { a: 'end' }); }
+      const order = ['Solar', 'Battery', 'Grid'], color = {}, loads = new Set();
+      S.filter(s => s.lane === 'power').forEach(s => { color[s.base] = s.color; if (s.load) loads.add(s.base); });
+      const under = ['Home', ...loads, 'Battery', 'Grid', 'Solar'];
+      [false, true].forEach(plan => {
+        const part = vis.filter(q => q.plan === plan), lists = {};
+        part.forEach(q => {
+          let e = zero;
+          order.concat([...loads, 'Home']).forEach(n => { const v = q.up[n]; if (v) { (lists['+' + n] = lists['+' + n] || []).push([q.t, e, e - v * k]); e -= v * k; } });
+          e = zero;
+          under.forEach(n => { const v = q.down[n]; if (v) { (lists['-' + n] = lists['-' + n] || []).push([q.t, e, e + v * k]); e += v * k; } });
+        });
+        Object.entries(lists).forEach(([n, list]) => shape(list, color[n.slice(1)], plan, n.slice(1), loads.has(n.slice(1))));
+      });
+      rule(zero, c.zero);
+      if (open) { const x = X(stop), word = this._planner ? 'plan' : 'forecast', label = m.end <= now ? 'No ' + word + ' available' : 'No ' + word + ' yet' + (m.end > a ? ' after ' + this._clock(m.end) : ''); if (W - R - x > label.length * 6.6 + 12) text((x + W - R) / 2, zero - 10, label, { a: 'middle', z: 12, w: 500 }); }
+      if (!this._ready && a < now) text((L + X(Math.min(b, now))) / 2, zero - 10, this._failed ? 'History not available, trying again' : 'Loading…', { a: 'middle', z: 12 });
+    }
+
+    // appliances: when, how long and how much
+    if (rows.length) {
+      const [y0] = lanes.rows;
+      title(y0, 'Appliances');
+      rows.forEach((base, i) => {
+        const yy = y0 + i * rowH, runs = m.runs.filter(r => r.base === base && r.end > a && r.start < b), name = runs[0].label, size = narrow ? 10 : 11;
+        let shortName = name;
+        while (shortName.length > 2 && this._width(shortName, size) > L - 8) shortName = shortName.replace(/…$/, '').slice(0, -1).trim() + '…';
+        out.push(`<rect x="${L}" y="${yy}" width="${W - L - R}" height="18" rx="5" fill="${c.panel}"/>`);
+        text(L - 6, yy + 13, shortName, { a: 'end', z: narrow ? 10 : 11 });
+        let busy = L;
+        runs.forEach((r, n) => {
+          const x = X(Math.max(a, r.start)), w = Math.max(5, X(Math.min(b, r.end)) - x), label = (r.plan && r.start > now ? this._clock(r.start) + ' · ' : '') + r.kwh.toFixed(1) + ' kWh', tw = label.length * 6.1;
+          out.push(`<rect data-k="${esc(base)}" data-load x="${x}" y="${yy + 1}" width="${w}" height="16" rx="4" fill="${r.color}" fill-opacity="${r.plan ? 0.42 : 0.95}"${r.plan ? ` stroke="${r.color}"` : ''}><title>${esc(name + ' ' + this._clock(r.start) + '-' + this._clock(r.end) + ', ' + r.kwh.toFixed(2) + ' kWh' + (r.plan ? ' (plan)' : ''))}</title></rect>`);
+          const next = runs[n + 1] ? X(runs[n + 1].start) : W - R;
+          if (w > tw + 10) text(x + w / 2, yy + 13, label, { a: 'middle', c: r.plan ? c.ink : '#fff', w: 500 });
+          else if (x + w + tw + 8 < next) { text(x + w + 5, yy + 13, label, { c: r.plan ? c.ink : c.muted, w: r.plan ? 500 : 400, h: 1 }); busy = x + w + tw + 8; return; }
+          else if (x - tw - 8 > busy) text(x - 5, yy + 13, label, { a: 'end', c: r.plan ? c.ink : c.muted, w: r.plan ? 500 : 400, h: 1 });
+          busy = x + w;
+        });
+      });
+    }
+
+    // battery level
+    if (hasSoc) {
+      const [y0, h] = lanes.soc, Y = (v) => y0 + h * (1 - v / 100), pts = [];
+      for (let t = a; t < b; t += GENERGY_SLOT) { const v = m.soc(t); if (v !== null) pts.push([t, v]); }
+      title(y0, 'Battery level');
+      [0, 50, 100].forEach(v => { rule(Y(v), v ? null : c.zero); text(L - 6, Y(v) + 4, v + '%', { a: 'end' }); });
+      out.push(`<defs><linearGradient id="gs" x1="0" x2="0" y1="0" y2="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(0 ${n1(y0)}) scale(1 ${n1(h)})"><stop offset="0" stop-color="${c.soc}" stop-opacity=".45"/><stop offset="1" stop-color="${c.soc}" stop-opacity=".04"/></linearGradient></defs>`);
+      const cut = m.current;
+      [pts.filter(p => p[0] <= cut), pts.filter(p => p[0] >= cut)].forEach((part, plan) => {
+        if (part.length < 2) return;
+        const x = (p) => X(p[0] === cut && now < b ? now : p[0]), last = part[part.length - 1];
+        const d = part.map((p, i) => (i ? 'L' : 'M') + x(p) + ' ' + n1(Y(p[1]))).join('') + (last[0] === cut ? '' : 'H' + X(last[0] + GENERGY_SLOT));
+        out.push(`<g data-k="Level"><path d="${d}V${n1(Y(0))}H${x(part[0])}Z" fill="url(#gs)"${plan ? ' opacity=".55"' : ''}/><path d="${d}" fill="none" stroke="${c.soc}" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"${plan ? ' stroke-dasharray="1 5"' : ''}/></g>`);
+      });
+      if (pts.length > 1) {
+        const v = pts.map(p => p[1]), hi = Math.max(...v), lo = Math.min(...v), mark = (p, above) => { const x = X(p[0]); out.push(`<circle data-k="Level" cx="${x}" cy="${n1(Y(p[1]))}" r="3.2" fill="${c.ink}" stroke="${c.soc}" stroke-width="1.5"/>`); text(Math.min(W - R - 16, Math.max(L + 18, x)), Y(p[1]) + (above ? -8 : 17), Math.round(p[1]) + '%', { c: c.ink, z: 12, w: 600, a: 'middle', k: 'Level', h: 1 }); };
+        if (hi - lo > 3) { mark(pts.find(p => p[1] >= hi - 1), hi < 84); mark(pts.find(p => p[1] <= lo + 1), lo < 24); }
+      }
+    }
+
+    if (now > a && now < b) { const x = X(now); out.push(`<line x1="${x + 0.5}" x2="${x + 0.5}" y1="18" y2="${n1(bottom)}" stroke="${c.accent}" stroke-width="1.5"/><rect x="${x - 17}" y="1" width="35" height="17" rx="8.5" fill="${c.accent}"/>`); text(x + 0.5, 13.5, 'Now', { c: c.onAccent, w: 600, a: 'middle' }); }
+    const cursor = `<g class="cur" visibility="hidden"><rect y="20" height="${n1(bottom - 20)}" fill="${c.ink}" fill-opacity=".14"/><rect class="pill" y="1" width="44" height="17" rx="8.5" fill="${c.ink}"/><text y="13.5" font-size="11" font-weight="600" text-anchor="middle" fill="${this._config.theme === 'light' ? '#fff' : '#1a1f2e'}"></text></g>`;
+    svg.setAttribute('height', Math.round(H));
+    svg.setAttribute('viewBox', `0 0 ${W} ${Math.round(H)}`);
+    svg.innerHTML = `<defs><pattern id="none" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><line x1="0" x2="0" y1="0" y2="7" stroke="${c.hatch}" stroke-width="2.5"/></pattern></defs>` + out.join('') + ink.join('') + cursor;
+    this._at = (px) => { const t = Math.floor((a + (px - L) / (W - L - R) * (b - a)) / GENERGY_SLOT) * GENERGY_SLOT; return px >= L && t >= a && t < b ? t : null; };
+    this._cursor = (t) => {
+      const g = svg.querySelector('.cur');
+      if (!g) return;
+      g.setAttribute('visibility', t && t >= a && t < b ? 'visible' : 'hidden');
+      if (!t) return;
+      const x = X(t), w = Math.max(2, X(t + GENERGY_SLOT) - x), mid = Math.min(W - 23, Math.max(23, x + w / 2)), [bar, pill, label] = g.children;
+      bar.setAttribute('x', x); bar.setAttribute('width', w); label.textContent = this._clock(t); const pw = this._twelve() ? 58 : 44, pm = Math.min(W - pw / 2 - 1, Math.max(pw / 2 + 1, mid)); pill.setAttribute('width', pw); pill.setAttribute('x', pm - pw / 2); label.setAttribute('x', pm);
+    };
+    this._read();
+    if (this._pin) this._light(this._pin);
+  }
+
+  // Totals of the window, the running quarter counted whole at its average so far; the cost only when every quarter with grid power has a price
+  _sum(m, a, b) {
+    const t = { solar: 0, home: 0, buy: 0, sell: 0, cost: 0 }, known = {}, S = this._config.series, has = (n) => S.some(s => s.base === n);
+    m.slots.forEach(q => {
+      if (q.t < a || q.t >= b) return;
+      const hours = 0.25;
+      if (q.home !== null) known.home = true;
+      if (has('Solar') && (!q.plan || S.some(s => s.js && s.base === 'Solar'))) known.solar = true;
+      if (q.grid !== null) known.grid = true;
+      t.solar += (q.up.Solar || 0) * hours; t.home += (q.home || 0) * hours;
+      t[q.grid > 0 ? 'buy' : 'sell'] += Math.abs(q.grid) * hours;
+      const rate = q.grid > 0 ? m.buy(q.t) : m.sell(q.t);
+      if (Math.abs(q.grid) >= 0.02) t.cost = rate === null || t.cost === null ? null : t.cost + q.grid * hours * rate;
+    });
+    const names = this._config.names || {}, item = (l, v) => `<span>${this._esc(l)} <b>${this._esc(v)}</b></span>`, kwh = (v) => v.toFixed(1) + ' kWh', out = [`<span>${{ '12 h': 'These 12 hours', Today: 'Whole day', Tomorrow: 'Tomorrow', '48 h': 'These 48 hours' }[this._window]}:</span>`];
+    if (known.solar) out.push(item(names.Solar || 'Solar', kwh(t.solar)));
+    if (known.home) out.push(item('Use', kwh(t.home)));
+    if (known.grid) { out.push(item('From grid', kwh(t.buy))); if (t.sell >= 0.05) out.push(item('To grid', kwh(t.sell))); if (t.cost !== null && has('Buy')) out.push(item('Grid cost', this._money(t.cost, 2))); }
+    if (!this._planner && a < m.now && b > m.now && (known.home || known.grid)) out.push(`<span>(${[known.solar && !S.some(s => s.js && s.base === 'Solar') && 'solar', known.home && 'use', known.grid && 'grid'].filter(Boolean).join(', ').replace(/, (\w+)$/, ' and $1')} so far)</span>`);
+    if (m.end > Math.max(a, m.now) && m.end < b - 2 * GENERGY_SLOT) out.push(`<span>(${this._planner ? 'planned' : 'solar forecast'} until ${this._clock(m.end)})</span>`);
+    this.shadowRoot.querySelector('.sum').innerHTML = !this._ready && a < m.now ? '<span>Loading…</span>' : out.length > 1 ? out.join('') : '';
+  }
+}
+
+if (!customElements.get('sigenergy-forecast-card')) {
+  customElements.define('sigenergy-forecast-card', SigenergyForecastCard);
+}
 
 // ═══════════════════════════════════════════════════════════
 // Sunrise/sunset annotation self-refresh.

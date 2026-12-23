@@ -142,6 +142,7 @@ You can also install them manually:
 | [EMHASS](https://github.com/davidusb-geern/emhass) | Energy optimization (add-on), MPC forecasts, financial tracking |
 | [HAEO](https://github.com/hass-energy/haeo) | Energy optimization (HACS integration), LP-based schedule with forecast attributes |
 | [Nordpool](https://github.com/custom-components/nordpool) | Electricity spot prices (Europe) |
+| [Energy Price Forecast EU](https://github.com/BackupBaTTerY/energypriceforecast-home-assistant) | Price forecast for the hours not published yet (37 European zones), drawn as a dashed chart line |
 | [Solcast PV Forecast](https://github.com/oziee/ha-solcast-solar) | Solar production forecasts |
 | Gobel Battery Monitor or similar BMS | Per-pack cell voltage and temperature monitoring |
 
@@ -423,6 +424,7 @@ To use: check the "**I have a Sigenergy inverter**" toggle on the first step of 
 | Settings Field | Description |
 |---|---|
 | `nordpool` | Nordpool spot price sensor |
+| `price_forecast` | Energy Price Forecast EU sensor (Current retail price or Price forecast series) for the chart's forecast line |
 | `current_import_price` | Live import electricity price (€/kWh) |
 | `current_export_price` | Live export electricity price (€/kWh) |
 
@@ -492,7 +494,7 @@ Configure in Settings → **🔧 Features** tab:
 | **EMHASS Forecast Table** | On | Shows collapsible forecast timeline table below the energy chart (when EMS = EMHASS) |
 | **HAEO Forecasts** | On | Adds HAEO forecast dashed lines to energy chart (when EMS = HAEO) |
 | **HAEO Forecast Table** | On | Shows collapsible forecast timeline table below the energy chart (when EMS = HAEO) |
-| **Deferrable Loads** | Off | Enables 3 deferrable load entity slots and schedule display |
+| **Deferrable Loads** | Off | Enables 5 deferrable load slots (plan, label and measured power) and schedule display |
 | **Financial Tracking** | On | Shows Cost Today and Savings Today metrics in chart header |
 | **Solar Forecast** | Off | Enables Solcast/forecast.solar entity slots and chip display |
 | **Weather Widget** | On | Shows weather emoji + temperature badge on house card |
@@ -534,6 +536,7 @@ Configure in Settings → **🎨 Display** tab:
 | **EV Charger Label** | AC CHARGER | Optional label override for the EV charger tile |
 | **Battery Flow Colors** | Default | Swap charge/discharge flow colors when your installation's battery color convention feels reversed |
 | **Chart Range** | Today | Default chart time span: Today, 24h, or 7 days |
+| **Chart Layout** | Classic | *Classic* draws everything in one ApexCharts plot. *Lanes* draws price, power, appliances and battery level above each other, with 12 h / Today / Tomorrow / 48 h buttons, live value tiles and totals per window. Lanes is drawn by Genergy itself, leaves out what you have no sensors for, and needs Chart Mode *Detailed*. Default Range and Refresh Interval only apply to Classic |
 | **Refresh Interval** | 60 seconds | ApexCharts refresh interval. Longer intervals preserve zoom/pan interactions better |
 | **SoC Ring Low** | 40% | Below this: SoC ring pulses red on house card |
 | **SoC Ring High** | 60% | Above this: green ring. Between low and high: orange |
